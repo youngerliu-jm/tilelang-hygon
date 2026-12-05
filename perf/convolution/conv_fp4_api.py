@@ -9,12 +9,61 @@ from perf.convolution.conv_fp4 import compile_packed4_kernel
 from perf.convolution.conv_wasp import _conv_geometry
 from perf.convolution.conv_wasp_api import _resolve_hcu_device
 
-_DUAL_WASP_TILES = {2: (32, 32), 8: (64, 128)}
+_DUAL_WASP_TILES = {2: (32, 32), 4: (64, 128), 8: (64, 128)}
+_PERSISTENT_WASP_TILES = {(256, 256), (128, 256), (256, 128), (128, 128)}
+
+
+def auto_select_fp4_schedule(
+    pixels: int,
+    ic: int,
+    oc: int,
+    num_cus: int,
+    *,
+    use_matrix_load_filter: bool = True,
+) -> dict:
+    """Select 128 KiB full-LDS tile/K/stage/swizzle schedule from sbx2 dual-die measurements."""
+    if oc % 256 != 0 and oc % 128 == 0:
+        tiles_256x128 = ((pixels + 255) // 256) * (oc // 128)
+        if tiles_256x128 < num_cus and ic % 512 == 0:
+            tile_size, block_k, num_stages = (128, 128), 512, 2
+        else:
+            tile_size = (256, 128)
+            block_k = 256 if ic % 256 == 0 else 128
+            num_stages = 2
+    else:
+        tiles_256 = ((pixels + 255) // 256) * ((oc + 255) // 256)
+        if (num_cus // 4) < tiles_256 < num_cus and ic % 512 == 0 and (not use_matrix_load_filter or oc % 128 == 0):
+            # Small-medium batch: Route A (128x128 BK=512, 128 KiB LDS) fills CUs and beat 256x256 by -14.4% on sbx2.
+            tile_size, block_k, num_stages = (128, 128), 512, 2
+        else:
+            # Large/medium batch (>= 1 wave) or tiny batch (LO-only <= num_cus/4):
+            # 256x256 BK=128 4-stage (128 KiB LDS) + HyTiS beat BK=256 2-stage on both 1x1 (69.82 us) and 3x3 (75.00 us).
+            tile_size = (256, 256)
+            if ic % 128 == 0:
+                block_k, num_stages = 128, 4
+            else:
+                block_k, num_stages = 128, 2
+
+    m_tiles = (pixels + tile_size[0] - 1) // tile_size[0]
+    n_tiles = (oc + tile_size[1] - 1) // tile_size[1]
+    total_tiles = m_tiles * n_tiles
+    die_swizzle = num_cus >= 96 and n_tiles > 1 and total_tiles >= num_cus and (num_cus % (2 * n_tiles) == 0)
+    return dict(
+        tile_size=tile_size,
+        block_k=block_k,
+        num_stages=num_stages,
+        use_hytis=True,
+        group_oc_tiles_on_die=die_swizzle,
+    )
 
 
 def _filter_block_n(consumer_waves, tile_size):
-    if consumer_waves == 8:
-        return 256 if tile_size == 256 else _DUAL_WASP_TILES[8][1]
+    if consumer_waves in (4, 8):
+        if tile_size == "auto":
+            return 128
+        if isinstance(tile_size, tuple):
+            return tile_size[1]
+        return 256 if tile_size == 256 else _DUAL_WASP_TILES[consumer_waves][1]
     return 32
 
 
@@ -81,6 +130,10 @@ def get_conv_fp4_kernel(
     num_persistent_blocks: int | None = None,
     output_dtype: str = "float32",
     output_scale_e8m0: int = 127,
+    group_oc_tiles_on_die: bool = False,
+    use_hytis: bool = False,
+    wasp_block_k: int | None = None,
+    wasp_num_stages: int = 2,
     device: torch.device | str | int | None = None,
 ):
     """Return a device-specific kernel for physical IC and logical OC (in elements).
@@ -103,14 +156,15 @@ def get_conv_fp4_kernel(
         N, IC, OC, kernel_size, stride, dilation, geometry, packed_int4_signed=packed_int4_signed,
         use_matrix_load_filter=use_matrix_load_filter, use_wasp=use_wasp, wasp_consumer_waves=wasp_consumer_waves,
         wasp_tile_size=wasp_tile_size, num_persistent_blocks=num_persistent_blocks, output_dtype=output_dtype,
-        output_scale_e8m0=output_scale_e8m0, device=device,
+        output_scale_e8m0=output_scale_e8m0, group_oc_tiles_on_die=group_oc_tiles_on_die, use_hytis=use_hytis,
+        wasp_block_k=wasp_block_k, wasp_num_stages=wasp_num_stages, device=device,
     )
 
 
 def _kernel_for_geometry(
     batch, ic, oc, kernel_size, stride, dilation, geometry, *, packed_int4_signed=None, use_matrix_load_filter=True,
     use_wasp=False, wasp_consumer_waves=1, wasp_tile_size=None, num_persistent_blocks=None, output_dtype="float32",
-    output_scale_e8m0=127, device=None,
+    output_scale_e8m0=127, group_oc_tiles_on_die=False, use_hytis=False, wasp_block_k=None, wasp_num_stages=2, device=None,
 ):
     if any(type(extent) is not int for extent in (batch, ic, oc)):
         raise TypeError("packed 4-bit convolution requires static integer dimensions")
@@ -120,17 +174,40 @@ def _kernel_for_geometry(
         raise TypeError("use_matrix_load_filter must be a bool")
     if type(use_wasp) is not bool:
         raise TypeError("use_wasp must be a bool")
+    if type(group_oc_tiles_on_die) is not bool:
+        raise TypeError("group_oc_tiles_on_die must be a bool")
+    if type(use_hytis) is not bool:
+        raise TypeError("use_hytis must be a bool")
     if type(wasp_consumer_waves) is not int:
         raise TypeError("wasp_consumer_waves must be an int")
     if wasp_consumer_waves != 1 and wasp_consumer_waves not in _DUAL_WASP_TILES:
-        raise ValueError("wasp_consumer_waves must be 1, 2, or 8")
+        raise ValueError("wasp_consumer_waves must be 1, 2, 4, or 8")
     if wasp_consumer_waves != 1 and not use_wasp:
         raise ValueError(f"wasp_consumer_waves={wasp_consumer_waves} requires use_wasp=True")
+    if wasp_block_k is not None:
+        if type(wasp_block_k) is not int or wasp_block_k not in (128, 256, 512):
+            raise ValueError("wasp_block_k must be 128, 256, 512, or None")
+        if ic % wasp_block_k != 0:
+            raise ValueError(f"wasp_block_k={wasp_block_k} requires IC divisible by {wasp_block_k}")
+    if type(wasp_num_stages) is not int or wasp_num_stages not in (2, 4):
+        raise ValueError("wasp_num_stages must be 2 or 4")
     if wasp_tile_size is not None:
-        if type(wasp_tile_size) is not int:
-            raise TypeError("wasp_tile_size must be an int or None")
-        if wasp_tile_size not in (128, 256) or wasp_consumer_waves != 8:
-            raise ValueError("wasp_tile_size must be 128 or 256 and requires wasp_consumer_waves=8")
+        if wasp_tile_size == "auto":
+            if wasp_consumer_waves != 8:
+                raise ValueError("wasp_tile_size='auto' requires wasp_consumer_waves=8")
+        elif isinstance(wasp_tile_size, tuple):
+            if (
+                len(wasp_tile_size) != 2
+                or any(type(x) is not int for x in wasp_tile_size)
+                or wasp_tile_size not in _PERSISTENT_WASP_TILES
+                or wasp_consumer_waves not in (4, 8)
+            ):
+                raise ValueError("wasp_tile_size tuple must be one of (256, 256), (128, 256), (256, 128), (128, 128) with wasp_consumer_waves in (4, 8)")
+        else:
+            if type(wasp_tile_size) is not int:
+                raise TypeError("wasp_tile_size must be an int, (tile_m, tile_n) tuple, 'auto', or None")
+            if wasp_tile_size not in (128, 256) or wasp_consumer_waves != 8:
+                raise ValueError("wasp_tile_size must be 128 or 256 and requires wasp_consumer_waves=8")
     if output_dtype not in ("float32", "fp4", "float4_e2m1fn"):
         raise ValueError("output_dtype must be 'float32', 'fp4', or 'float4_e2m1fn'")
     output_fp4 = output_dtype in ("fp4", "float4_e2m1fn")
@@ -139,31 +216,49 @@ def _kernel_for_geometry(
             raise ValueError("FP4 output is only supported for conv2d_fp4")
         if type(output_scale_e8m0) is not int or not (0 <= output_scale_e8m0 <= 255):
             raise ValueError("output_scale_e8m0 must be an int in [0, 255]")
-        if not use_wasp or wasp_consumer_waves != 8:
-            raise ValueError("FP4 output requires use_wasp=True and wasp_consumer_waves=8")
+        if not use_wasp or wasp_consumer_waves not in (4, 8):
+            raise ValueError("FP4 output requires use_wasp=True and wasp_consumer_waves=8 (or 4)")
+    is_persistent_tile = wasp_tile_size in (256, "auto") or isinstance(wasp_tile_size, tuple)
     if num_persistent_blocks is not None:
         if type(num_persistent_blocks) is not int:
             raise TypeError("num_persistent_blocks must be an int or None")
         if num_persistent_blocks <= 0:
             raise ValueError("num_persistent_blocks must be positive")
-        if wasp_tile_size != 256:
+        if not is_persistent_tile:
             raise ValueError("num_persistent_blocks requires wasp_tile_size=256")
-    tile_shape = _DUAL_WASP_TILES.get(wasp_consumer_waves) if wasp_tile_size is None else (wasp_tile_size // 2, wasp_tile_size)
     if min(batch, ic, oc) <= 0 or max(batch, ic // 4, oc) > 65535:
         raise ValueError("FP4 convolution dimensions must be positive and fit the TLS descriptor")
     pixels = batch * geometry.output_h * geometry.output_w
     if pixels > 2**31 - 1 or ic % 4:
         raise ValueError("raw packed convolution requires IC divisible by 4 and N*OH*OW < 2**31")
-    block_n = _filter_block_n(wasp_consumer_waves, wasp_tile_size)
-    if use_matrix_load_filter and (ic % 128 or oc % block_n):
-        raise ValueError(f"raw MLS weights require IC divisible by 128 and OC divisible by {block_n}")
     if packed_int4_signed is not None:
         max_magnitude = 8 if packed_int4_signed else 15
         if kernel_size**2 * ic * max_magnitude**2 > 2**31 - 1:
             raise ValueError("the packed integer reduction can overflow an INT32 accumulator")
     device_index, props, arch = _resolve_hcu_device(device)
-    use_wdra = wasp_tile_size == 256
-    if use_wdra and num_persistent_blocks is None:
+    if wasp_tile_size == "auto":
+        auto_grid = num_persistent_blocks if num_persistent_blocks is not None else props.multi_processor_count
+        auto_cfg = auto_select_fp4_schedule(
+            pixels, ic, oc, auto_grid, use_matrix_load_filter=use_matrix_load_filter
+        )
+        wasp_tile_size = auto_cfg["tile_size"]
+        if wasp_block_k is None:
+            wasp_block_k = auto_cfg["block_k"]
+        if wasp_num_stages == 2 and auto_cfg["num_stages"] != 2:
+            wasp_num_stages = auto_cfg["num_stages"]
+        use_hytis = use_hytis or auto_cfg["use_hytis"]
+        group_oc_tiles_on_die = group_oc_tiles_on_die or auto_cfg["group_oc_tiles_on_die"]
+    if wasp_tile_size is None:
+        tile_shape = _DUAL_WASP_TILES.get(wasp_consumer_waves)
+    elif isinstance(wasp_tile_size, tuple):
+        tile_shape = (wasp_tile_size[0] // 2, wasp_tile_size[1])
+    else:
+        tile_shape = (wasp_tile_size // 2, wasp_tile_size)
+    block_n = _filter_block_n(wasp_consumer_waves, wasp_tile_size)
+    if use_matrix_load_filter and (ic % 128 or oc % block_n):
+        raise ValueError(f"raw MLS weights require IC divisible by 128 and OC divisible by {block_n}")
+    use_wdra = is_persistent_tile and wasp_consumer_waves == 8
+    if is_persistent_tile and num_persistent_blocks is None:
         num_persistent_blocks = props.multi_processor_count
     return _cached_kernel(
         device_index,
@@ -177,6 +272,10 @@ def _kernel_for_geometry(
         signed=packed_int4_signed,
         output_fp4=output_fp4,
         scale=output_scale_e8m0 if output_fp4 else 127,
+        group_oc_tiles_on_die=group_oc_tiles_on_die,
+        use_hytis=use_hytis,
+        block_k_override=wasp_block_k,
+        num_stages=wasp_num_stages,
     )
 
 
@@ -195,6 +294,10 @@ def conv2d_fp4(
     num_persistent_blocks: int | None = None,
     output_dtype: str = "float32",
     output_scale_e8m0: int = 127,
+    group_oc_tiles_on_die: bool = False,
+    use_hytis: bool = False,
+    wasp_block_k: int | None = None,
+    wasp_num_stages: int = 2,
 ) -> torch.Tensor:
     """Convolve prepacked E2M1 bytes; output defaults to FP32, unscaled.
 
@@ -233,6 +336,10 @@ def conv2d_fp4(
         num_persistent_blocks=num_persistent_blocks,
         output_dtype=output_dtype,
         output_scale_e8m0=output_scale_e8m0,
+        group_oc_tiles_on_die=group_oc_tiles_on_die,
+        use_hytis=use_hytis,
+        wasp_block_k=wasp_block_k,
+        wasp_num_stages=wasp_num_stages,
     )
 
 

@@ -1393,11 +1393,6 @@ def test_tls_fp4_keeps_setup_inside_active_wave_scope():
     assert all(match.start() > guard for match in re.finditer(r"_tl_tls_resource_\d+_t _tl_tls_resource_\d+\(", source))
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="packed-4-bit TLS setups are emitted inside the serial loop while the "
-    "B16 path hoists them above it; see plan_merge_fp4_into_b8.md open item",
-)
 def test_tls_fp4_setup_hoisting_matches_b16():
     """Constructors should be loop invariant for packed 4-bit, as they are for B16."""
 
@@ -1726,3 +1721,109 @@ def test_tls_rejects_four_bit_dtypes_that_are_not_packed_fp4(dtype):
     destination = tvm.tirx.decl_buffer((32, 128), dtype, scope="shared")
     with pytest.raises(ValueError, match="8-bit or 16-bit"):
         T.img2col_load(source, destination)
+
+
+def test_hytis_planner_and_adaptive_layout_contract():
+    """Verify HyTiS tail planner (48/96 CU, LO-only) and §3.3 adaptive layout bijection."""
+    from perf.convolution.conv_fp4 import (
+        _map_tile_id_py,
+        _plan_hytis_tail,
+        _select_adaptive_tile_layout,
+    )
+
+    # 48 CU Case 2/4: 392 = 48*8 + 8 -> 128x128 tail (32 tiles <= 48)
+    p48 = _plan_hytis_tail(392, 48, 128, 256, True, True, True)
+    assert p48 == dict(
+        n1_waves=8, n1_tiles=384, rem_tiles=8, l2_block_m=64, l2_block_n=128,
+        sub_m=2, sub_n=2, factor=4, n2_tiles=32, lo_only=False,
+    )
+    # 96 CU Case 2/4: 392 = 96*4 + 8 -> 64x128 tail (64 tiles <= 96)
+    p96 = _plan_hytis_tail(392, 96, 128, 256, True, True, True)
+    assert p96 == dict(
+        n1_waves=4, n1_tiles=384, rem_tiles=8, l2_block_m=32, l2_block_n=128,
+        sub_m=4, sub_n=2, factor=8, n2_tiles=64, lo_only=False,
+    )
+    # Small batch LO-only: 4 tiles on 16 CUs -> 16 tiles of 128x128
+    p_lo = _plan_hytis_tail(4, 16, 128, 256, True, True, True)
+    assert p_lo["lo_only"] is True and p_lo["n2_tiles"] == 16 and p_lo["l2_block_m"] == 64
+    # Exact multiple -> TO-only (None)
+    assert _plan_hytis_tail(384, 48, 128, 256, True, True, True) is None
+
+    # Adaptive layout: 16x16 on 48 CUs picks group_m/group_n over row-major and is bijective
+    kind, gs = _select_adaptive_tile_layout(16, 16, 48, 256, 256, 240)
+    assert kind in ("group_m", "group_n") and gs in (6, 7)
+    coords = {_map_tile_id_py(tid, 16, 16, kind, gs) for tid in range(256)}
+    assert len(coords) == 256
+
+
+@pytest.mark.parametrize(
+    "batch,height,width,ic,oc,ks,pad,grid,out_dtype,use_hytis,die_swizzle",
+    [
+        (5, 16, 16, 512, 512, 1, 0, 8, "fp4", True, False),
+        (9, 16, 16, 256, 256, 1, 0, 8, "fp4", True, False),
+        (2, 16, 16, 256, 512, 1, 0, 16, "fp4", True, False),
+        (4, 16, 16, 256, 1024, 1, 0, 6, "fp4", True, False),
+        (5, 16, 16, 256, 256, 3, 1, 4, "float32", True, False),
+        (4, 16, 16, 256, 512, 1, 0, 4, "fp4", False, True),
+    ],
+    ids=[
+        "hytis-128x128-tail-fp4",
+        "hytis-64x128-tail-fp4",
+        "hytis-lo-only-fp4",
+        "hytis-adaptive-layout-fp4",
+        "hytis-3x3-odd-steps-fp32",
+        "die-swizzle-fp4",
+    ],
+)
+def test_conv2d_fp4_hytis_and_die_swizzle(
+    batch, height, width, ic, oc, ks, pad, grid, out_dtype, use_hytis, die_swizzle
+):
+    _require_gfx946_or_gfx948()
+    torch.manual_seed(17)
+    a_gpu = torch.randint(-128, 127, (batch, height, width, ic // 2), dtype=torch.int8, device="cuda")
+    b_gpu = torch.randint(-128, 127, (oc, ks, ks, ic // 2), dtype=torch.int8, device="cuda")
+    common = dict(
+        stride=1,
+        dilation=1,
+        padding=pad,
+        use_matrix_load_filter=True,
+        use_wasp=True,
+        wasp_consumer_waves=8,
+        wasp_tile_size=256,
+        num_persistent_blocks=grid,
+        output_dtype=out_dtype,
+        output_scale_e8m0=132,
+    )
+    ref = conv2d_fp4(a_gpu, b_gpu, use_hytis=False, group_oc_tiles_on_die=False, **common).cpu()
+    got = conv2d_fp4(a_gpu, b_gpu, use_hytis=use_hytis, group_oc_tiles_on_die=die_swizzle, **common).cpu()
+    assert torch.equal(ref, got)
+
+
+def test_auto_select_fp4_schedule_contract():
+    from perf.convolution.conv_fp4_api import auto_select_fp4_schedule
+
+    # Case 2 (1x1, 96 CU dual-die): 256x256 BK=128 4-stage + HyTiS + dual-die swizzle
+    c2 = auto_select_fp4_schedule(1024 * 49, 2048, 512, 96)
+    assert c2 == dict(tile_size=(256, 256), block_k=128, num_stages=4, use_hytis=True, group_oc_tiles_on_die=True)
+
+    # Case 4 (3x3, 96 CU dual-die, single OC tile): 256x256 BK=128 4-stage + HyTiS, no swizzle needed
+    c4 = auto_select_fp4_schedule(512 * 196, 256, 256, 96)
+    assert c4 == dict(tile_size=(256, 256), block_k=128, num_stages=4, use_hytis=True, group_oc_tiles_on_die=False)
+
+    # Small-medium batch (N=128 -> 50 tiles on 96 CU): Route A 128x128 BK=512 (128 KiB LDS)
+    sm = auto_select_fp4_schedule(128 * 49, 2048, 512, 96)
+    assert sm == dict(tile_size=(128, 128), block_k=512, num_stages=2, use_hytis=True, group_oc_tiles_on_die=True)
+
+    # Tiny batch (N=16 -> 8 tiles <= 96/4): 256x256 triggers LO-only
+    tiny = auto_select_fp4_schedule(16 * 49, 2048, 512, 96)
+    assert tiny == dict(tile_size=(256, 256), block_k=128, num_stages=4, use_hytis=True, group_oc_tiles_on_die=False)
+
+    # IC=128 layer: 256x256 BK=128 4-stage (128 KiB full LDS)
+    ic128 = auto_select_fp4_schedule(512 * 196, 128, 256, 96)
+    assert ic128 == dict(tile_size=(256, 256), block_k=128, num_stages=4, use_hytis=True, group_oc_tiles_on_die=False)
+
+    # Narrow OC=128 layer: 256x128 for large batch, Route A 128x128 BK=512 for smaller batch
+    oc128_lg = auto_select_fp4_schedule(512 * 196, 512, 128, 96)
+    assert oc128_lg["tile_size"] == (256, 128)
+    oc128_sm = auto_select_fp4_schedule(32 * 196, 512, 128, 96)
+    assert oc128_sm["tile_size"] == (128, 128) and oc128_sm["block_k"] == 512

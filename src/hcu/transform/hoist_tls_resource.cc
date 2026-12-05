@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "hcu/op/builtin.h"
 #include "hcu/utils/extern_call_checker.h"
 #include "op/builtin.h"
 
@@ -243,9 +244,15 @@ private:
     }
     if (const auto *op = stmt.as<AttrStmtNode>()) {
       auto body = Rewrite(op->body);
+      auto attr = Downcast<AttrStmt>(stmt);
+      // Shared-memory byte-size metadata does not delimit wave/lexical scope;
+      // let loop-invariant packed-4-bit TLS constructors hoist past it.
+      if (op->attr_key == attr::kMlsActualSizeBytesMap) {
+        attr.CopyOnWrite()->body = std::move(body.stmt);
+        return {attr, std::move(body.pending)};
+      }
       // Thread bindings and other lexical attributes can delimit codegen or
       // active-wave scopes. Keep setup inside every attribute conservatively.
-      auto attr = Downcast<AttrStmt>(stmt);
       attr.CopyOnWrite()->body = Flush(std::move(body));
       return {attr, {}};
     }

@@ -10,6 +10,54 @@ from perf.convolution.conv_int8 import _int8_geometry, conv_int8_bias_relu
 from perf.convolution.conv_wasp_api import _resolve_hcu_device
 
 
+def auto_select_int8_schedule(
+    pixels: int,
+    ic: int,
+    oc: int,
+    num_cus: int,
+    *,
+    use_matrix_load_filter: bool = True,
+) -> dict:
+    """Select 128 KiB full-LDS tile/K/stage/swizzle schedule for INT8 WASP."""
+    if oc % 256 != 0 and oc % 128 == 0:
+        tiles_256x128 = ((pixels + 255) // 256) * (oc // 128)
+        if tiles_256x128 < num_cus and ic % 256 == 0:
+            block_m, block_n, block_k, num_stages = 128, 128, 256, 2
+        else:
+            block_m, block_n = 256, 128
+            block_k, num_stages = (128, 2) if ic % 128 == 0 else (64, 4)
+    else:
+        tiles_256 = ((pixels + 255) // 256) * ((oc + 255) // 256)
+        if (num_cus // 4) < tiles_256 < num_cus and ic % 256 == 0 and (not use_matrix_load_filter or oc % 128 == 0):
+            # Small-medium batch: Route A (128x128 BK=256, 128 KiB LDS) fills CUs.
+            block_m, block_n, block_k, num_stages = 128, 128, 256, 2
+        else:
+            block_m, block_n = 256, 256
+            if tiles_256 <= num_cus // 4 and ic % 64 == 0:
+                # Tiny batch (LO-only): 128x128 BK=64 4-stage delivered 2.08x speedup on sbx2.
+                block_k, num_stages = 64, 4
+            elif ic % 128 == 0:
+                # Large batch: 256x256 BK=128 2-stage + HyTiS beat BK=64 4-stage on all 4 sbx2 cases (69.75%-73.60% eff peak).
+                block_k, num_stages = 128, 2
+            elif ic % 64 == 0:
+                block_k, num_stages = 64, 4
+            else:
+                block_k, num_stages = 128, 2
+
+    m_blocks = (pixels + block_m - 1) // block_m
+    n_blocks = (oc + block_n - 1) // block_n
+    total_blocks = m_blocks * n_blocks
+    die_swizzle = num_cus >= 96 and n_blocks > 1 and total_blocks >= num_cus and (num_cus % (2 * n_blocks) == 0)
+    return dict(
+        block_M=block_m,
+        block_N=block_n,
+        block_K=block_k,
+        num_stages=num_stages,
+        use_hytis=True,
+        group_oc_tiles_on_die=die_swizzle,
+    )
+
+
 @lru_cache(maxsize=128)
 def _cached_kernel(device_index, shape, **options):
     with torch.cuda.device(device_index):
@@ -30,12 +78,15 @@ def get_conv_int8_kernel(
     block_M: int = 256,
     block_N: int = 256,
     block_K: int = 128,
+    num_stages: int = 2,
     num_persistent_blocks: int | None = None,
     use_matrix_load_filter: bool = True,
     k_stagger_groups: int = 0,
     requantize: bool = False,
     use_dsl_matrix_store: bool = False,
     group_oc_tiles_on_die: bool = False,
+    use_hytis: bool = False,
+    auto_schedule: bool = False,
     device: torch.device | str | int | None = None,
 ):
     """Return a compiled kernel specialized to the static NHWC shape and device.
@@ -51,10 +102,20 @@ def get_conv_int8_kernel(
     It applies with multiple OC tiles when the grid is divisible by twice
     the number of OC tiles.
     """
-    padding, _, _ = _int8_geometry(N, H, W, IC, OC, kernel_size, stride, dilation, padding)
+    padding, oh, ow = _int8_geometry(N, H, W, IC, OC, kernel_size, stride, dilation, padding)
     device_index, props, _ = _resolve_hcu_device(device)
     if num_persistent_blocks is None:
         num_persistent_blocks = props.multi_processor_count
+    if auto_schedule:
+        auto_cfg = auto_select_int8_schedule(
+            N * oh * ow, IC, OC, num_persistent_blocks, use_matrix_load_filter=use_matrix_load_filter
+        )
+        block_M = auto_cfg["block_M"]
+        block_N = auto_cfg["block_N"]
+        block_K = auto_cfg["block_K"]
+        num_stages = auto_cfg["num_stages"]
+        use_hytis = True
+        group_oc_tiles_on_die = group_oc_tiles_on_die or auto_cfg["group_oc_tiles_on_die"]
     return _cached_kernel(
         device_index,
         (N, H, W, IC, OC),
@@ -65,12 +126,14 @@ def get_conv_int8_kernel(
         block_M=block_M,
         block_N=block_N,
         block_K=block_K,
+        num_stages=num_stages,
         num_persistent_blocks=num_persistent_blocks,
         use_matrix_load_filter=use_matrix_load_filter,
         k_stagger_groups=k_stagger_groups,
         requantize=requantize,
         use_dsl_matrix_store=use_dsl_matrix_store,
         group_oc_tiles_on_die=group_oc_tiles_on_die,
+        use_hytis=use_hytis,
     )
 
 

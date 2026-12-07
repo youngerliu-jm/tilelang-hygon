@@ -13,27 +13,35 @@ from perf.convolution.conv_int8_api import auto_select_int8_schedule
 
 
 def test_plan_int8_hytis_tail_two_level():
-    # Case 1/2/3/4 on 96 CU: 392 tiles = 4 waves of 96 + 8 tail tiles -> 32x 128x128 L2 tiles.
-    plan = _plan_int8_hytis_tail(392, 96, 256, 256, True, 4)
+    # Case 1/2/3/4 on 96 CU: 392 tiles = 4 waves of 96 + 8 tail tiles -> 64x 64x128 L2 tiles (factor=8).
+    plan = _plan_int8_hytis_tail(392, 96, 256, 256, True, 2)
     assert plan is not None
     assert plan["n1_waves"] == 4
     assert plan["n1_tiles"] == 384
     assert plan["rem_tiles"] == 8
-    assert plan["l2_block_m"] == 128
-    assert plan["l2_half_m"] == 64
+    assert plan["l2_block_m"] == 64
+    assert plan["l2_half_m"] == 32
     assert plan["l2_block_n"] == 128
-    assert plan["factor"] == 4
-    assert plan["n2_tiles"] == 32
+    assert plan["factor"] == 8
+    assert plan["n2_tiles"] == 64
     assert plan["lo_only"] is False
+
+    # Fallback to 128x128 (factor=4) when 64x128 exceeds 1 wave (e.g. rem=16 -> 16*8=128>96, 16*4=64<=96)
+    # or when allow_m64=False (use_dsl_matrix_store).
+    plan_fb = _plan_int8_hytis_tail(96 + 16, 96, 256, 256, True, 2)
+    assert plan_fb is not None and plan_fb["l2_block_m"] == 128 and plan_fb["factor"] == 4
+    plan_dsl = _plan_int8_hytis_tail(392, 96, 256, 256, True, 2, allow_m64=False)
+    assert plan_dsl is not None and plan_dsl["l2_block_m"] == 128 and plan_dsl["factor"] == 4
 
 
 def test_plan_int8_hytis_tail_lo_only():
-    # Tiny batch: 8 tiles on 96 CU -> LO-only 32x 128x128 tiles.
+    # Tiny batch: 8 tiles on 96 CU -> LO-only 64x 64x128 tiles.
     plan = _plan_int8_hytis_tail(8, 96, 256, 256, True, 4)
     assert plan is not None
     assert plan["lo_only"] is True
     assert plan["n1_waves"] == 0
-    assert plan["n2_tiles"] == 32
+    assert plan["l2_block_m"] == 64
+    assert plan["n2_tiles"] == 64
 
 
 def test_plan_int8_hytis_tail_inactive():

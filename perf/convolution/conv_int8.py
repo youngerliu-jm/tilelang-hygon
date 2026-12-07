@@ -71,8 +71,11 @@ TL_DEVICE void requant_store(const int32_t *src, const float *weight_scale,
   constexpr int AtomCols = WaveN / 64;
   const int wave = ::tl::get_warp_id() - wave_base;
   float scales[AtomCols * 4];
+  float scaled_bias[AtomCols * 4];
+  const float combined_scale = activation_scale * output_inv_scale;
   ::tl::static_for<0, AtomCols * 4, 1>{}([&](auto j) {
-    scales[j.value] = activation_scale * weight_scale[j.value];
+    scales[j.value] = combined_scale * weight_scale[j.value];
+    scaled_bias[j.value] = bias[j.value] * output_inv_scale;
   });
   ::tl::static_for<0, (WaveM / 32) * AtomCols, 1>{}([&](auto atom) {
     constexpr int row_atom = atom.value / AtomCols;
@@ -84,10 +87,10 @@ TL_DEVICE void requant_store(const int32_t *src, const float *weight_scale,
                                + col.value * 4 + row.value % 4;
         constexpr int scale_col = col_atom * 4 + col.value;
         const float value = fmaf(static_cast<float>(src[source]),
-                                 scales[scale_col], bias[scale_col]);
+                                 scales[scale_col], scaled_bias[scale_col]);
         float clamped;
         asm("v_med3_f32 %0, %1, 0, %2" : "=v"(clamped)
-            : "v"(value * output_inv_scale), "s"(127.0f));
+            : "v"(value), "s"(127.0f));
         // The packed conversion truncates, so round before packing.
         return nearbyintf(clamped);
       };
@@ -110,6 +113,98 @@ TL_DEVICE void requant_store(const int32_t *src, const float *weight_scale,
         ::tl::mls::detail::mfmt_traits<4>::value);
     asm volatile("matrix_store_64x32_b8 %0, %1 t r" :: "v"(packed), "s"(resource) : "memory");
     __builtin_amdgcn_sched_barrier(0);
+  });
+}
+
+// 16-row per-wave coalesced store for HyTiS 64x128 tail tiles (BlockM=32, BlockN=128).
+// Under trans_c=1 (lit=0), each lane already holds contiguous Alt2 (2x FP16) or Alt4 (4x INT8)
+// channels for rows r*4 + (lane >> 4), so no ds_bpermute or LDS staging is needed.
+template <int BlockM, int BlockN, bool CheckM, bool CheckN>
+TL_DEVICE void dequant_store_m32(const int32_t *src, const float *weight_scale,
+                                 const float *bias, float activation_scale,
+                                 ::tl::half_t *dst, int stride, int rows,
+                                 int m_base, int n_base, int wave_base) {
+  static_assert(BlockM == 32 && BlockN == 128);
+  const int wave = ::tl::get_warp_id() - wave_base;
+  const int lane = ::tl::get_lane_id();
+  const int wm = wave % 2, wn = wave / 2;
+  const int row_base = m_base + wm * 16 + (lane >> 4);
+  const int col_base = n_base + wn * 64 + (lane & 15) * 2;
+  float scales[4];
+  ::tl::static_for<0, 4, 1>{}([&](auto j) {
+    scales[j.value] = activation_scale * weight_scale[j.value];
+  });
+  ::tl::static_for<0, 2, 1>{}([&](auto col_atom) {
+    const int n = col_base + col_atom.value * 32;
+    ::tl::static_for<0, 4, 1>{}([&](auto r) {
+      const int m = row_base + r.value * 4;
+      if (!CheckM || m < rows) {
+        constexpr int s0 = col_atom.value * 8 + r.value;
+        constexpr int s1 = col_atom.value * 8 + 4 + r.value;
+        constexpr int c0 = col_atom.value * 2;
+        constexpr int c1 = col_atom.value * 2 + 1;
+        const float v0 = fmaf(static_cast<float>(src[s0]), scales[c0], bias[c0]);
+        const float v1 = fmaf(static_cast<float>(src[s1]), scales[c1], bias[c1]);
+        ::tl::half_t h0 = static_cast<::tl::half_t>(max(v0, 0.0f));
+        ::tl::half_t h1 = static_cast<::tl::half_t>(max(v1, 0.0f));
+        ::tl::half_t *row_ptr = dst + static_cast<int64_t>(m) * stride + n;
+        if (!CheckN || n + 2 <= stride) {
+          ::tl::half_t pair[2] = {h0, h1};
+          *reinterpret_cast<unsigned int *>(row_ptr) = *reinterpret_cast<unsigned int *>(pair);
+        } else if (n < stride) {
+          row_ptr[0] = h0;
+        }
+      }
+    });
+  });
+}
+
+template <int BlockM, int BlockN, bool CheckM, bool CheckN>
+TL_DEVICE void requant_store_m32(const int32_t *src, const float *weight_scale,
+                                 const float *bias, float activation_scale,
+                                 float output_inv_scale, int8_t *dst, int stride,
+                                 int rows, int m_base, int n_base, int wave_base) {
+  static_assert(BlockM == 32 && BlockN == 128);
+  const int wave = ::tl::get_warp_id() - wave_base;
+  const int lane = ::tl::get_lane_id();
+  const int wm = wave % 2, wn = wave / 2;
+  const int row_base = m_base + wm * 16 + (lane >> 4);
+  const int n = n_base + wn * 64 + (lane & 15) * 4;
+  float scales[4];
+  float scaled_bias[4];
+  const float combined_scale = activation_scale * output_inv_scale;
+  ::tl::static_for<0, 4, 1>{}([&](auto j) {
+    scales[j.value] = combined_scale * weight_scale[j.value];
+    scaled_bias[j.value] = bias[j.value] * output_inv_scale;
+  });
+  ::tl::static_for<0, 4, 1>{}([&](auto r) {
+    const int m = row_base + r.value * 4;
+    if (!CheckM || m < rows) {
+      auto convert = [&](auto col) {
+        constexpr int source = col.value * 4 + r.value;
+        const float value = fmaf(static_cast<float>(src[source]),
+                                 scales[col.value], scaled_bias[col.value]);
+        float clamped;
+        asm("v_med3_f32 %0, %1, 0, %2" : "=v"(clamped)
+            : "v"(value), "s"(127.0f));
+        return nearbyintf(clamped);
+      };
+      unsigned bytes;
+      asm("v_cvt_pk_i8_f32 %0, %1, %2, 0" : "=v"(bytes)
+          : "v"(convert(::tl::number<0>{})), "v"(convert(::tl::number<1>{})));
+      asm("v_cvt_pk_i8_f32 %0, %1, %2, %3 op_sel:[0,0,0,1]" : "=v"(bytes)
+          : "v"(convert(::tl::number<2>{})), "v"(convert(::tl::number<3>{})), "v"(bytes));
+      int8_t *row_ptr = dst + static_cast<int64_t>(m) * stride + n;
+      if (!CheckN || n + 4 <= stride) {
+        *reinterpret_cast<unsigned int *>(row_ptr) = bytes;
+      } else {
+        ::tl::static_for<0, 4, 1>{}([&](auto c) {
+          if (n + c.value < stride) {
+            row_ptr[c.value] = static_cast<int8_t>((bytes >> (c.value * 8)) & 0xffu);
+          }
+        });
+      }
+    }
   });
 }
 
@@ -195,32 +290,39 @@ def _select_adaptive_tile_layout(m_tiles, n_tiles, grid_x, full_m, full_n, activ
     return best
 
 
-def _plan_int8_hytis_tail(total_blocks, num_persistent_blocks, block_M, block_N, use_hytis, num_stages):
-    """Plan HyTiS two-level (or LO-only) 128x128 tail split for INT8 WASP."""
+def _plan_int8_hytis_tail(
+    total_blocks, num_persistent_blocks, block_M, block_N, use_hytis, num_stages, allow_m64=True
+):
+    """Plan HyTiS two-level (or LO-only) tail split for INT8 WASP.
+
+    Prefers 64x128 (factor=8) when the coalesced 16-row C++ epilogue is available,
+    falling back to 128x128 (factor=4) for larger tails or use_dsl_matrix_store.
+    """
     if not (use_hytis and num_stages in (2, 4) and block_M == 256 and block_N in (128, 256)):
         return None
     n1_waves, rem_tiles = divmod(total_blocks, num_persistent_blocks)
     if rem_tiles == 0:
         return None
-    # Native INT8/FP16 hardware matrix stores require half_M >= 64 and block_N >= 128,
-    # so Level 2 uses 128x128 (l2_half_m=64, l2_block_n=128).
-    l2_block_m, l2_block_n = 128, 128
-    sub_m, sub_n = block_M // l2_block_m, block_N // l2_block_n
-    factor = sub_m * sub_n
-    if factor > 1 and rem_tiles * factor <= num_persistent_blocks:
-        return dict(
-            n1_waves=n1_waves,
-            n1_tiles=n1_waves * num_persistent_blocks,
-            rem_tiles=rem_tiles,
-            l2_block_m=l2_block_m,
-            l2_half_m=l2_block_m // 2,
-            l2_block_n=l2_block_n,
-            sub_m=sub_m,
-            sub_n=sub_n,
-            factor=factor,
-            n2_tiles=rem_tiles * factor,
-            lo_only=(n1_waves == 0),
-        )
+    candidates = ((64, 128), (128, 128)) if allow_m64 else ((128, 128),)
+    for l2_block_m, l2_block_n in candidates:
+        if block_M % l2_block_m != 0 or block_N % l2_block_n != 0:
+            continue
+        sub_m, sub_n = block_M // l2_block_m, block_N // l2_block_n
+        factor = sub_m * sub_n
+        if factor > 1 and rem_tiles * factor <= num_persistent_blocks:
+            return dict(
+                n1_waves=n1_waves,
+                n1_tiles=n1_waves * num_persistent_blocks,
+                rem_tiles=rem_tiles,
+                l2_block_m=l2_block_m,
+                l2_half_m=l2_block_m // 2,
+                l2_block_n=l2_block_n,
+                sub_m=sub_m,
+                sub_n=sub_n,
+                factor=factor,
+                n2_tiles=rem_tiles * factor,
+                lo_only=(n1_waves == 0),
+            )
     return None
 
 
@@ -300,7 +402,9 @@ def conv_int8_bias_relu(
     m_blocks = tl.cdiv(M, block_M)
     n_blocks = tl.cdiv(OC, block_N)
     total_blocks = m_blocks * n_blocks
-    hytis = _plan_int8_hytis_tail(total_blocks, num_persistent_blocks, block_M, block_N, use_hytis, num_stages)
+    hytis = _plan_int8_hytis_tail(
+        total_blocks, num_persistent_blocks, block_M, block_N, use_hytis, num_stages, allow_m64=not use_dsl_matrix_store
+    )
     if hytis is not None and hytis["lo_only"]:
         grid_size = hytis["n2_tiles"]
     else:
@@ -345,8 +449,12 @@ def conv_int8_bias_relu(
         l2_store_layout = None
     if hytis is not None:
         l2_store_args = f"{hytis['l2_half_m']}, {hytis['l2_block_n']}, {int(check_m)}, {int(check_n)}"
-        l2_dequant_store = f"int8_conv::dequant_store<{l2_store_args}>"
-        l2_requant_store = f"int8_conv::requant_store<{l2_store_args}>"
+        if hytis["l2_half_m"] == 32:
+            l2_dequant_store = f"int8_conv::dequant_store_m32<{l2_store_args}>"
+            l2_requant_store = f"int8_conv::requant_store_m32<{l2_store_args}>"
+        else:
+            l2_dequant_store = f"int8_conv::dequant_store<{l2_store_args}>"
+            l2_requant_store = f"int8_conv::requant_store<{l2_store_args}>"
     else:
         l2_dequant_store = dequant_store
         l2_requant_store = requant_store
@@ -384,13 +492,14 @@ def conv_int8_bias_relu(
         T.sched_barrier(0)
 
     @T.macro
-    def requantize_value(value, scale_shard, bias_shard, activation_scale, output_inv_scale, j, cur_channels_per_wave):
+    def requantize_value(value, scale_shard, bias_shard, combined_scale, output_inv_scale, j, cur_channels_per_wave):
         # The Alt4 accumulator and these parameter shards own the same OC.
         parameter_index = j % cur_channels_per_wave // 64 * 4 + j % 4
-        scale = activation_scale * scale_shard[parameter_index]
-        value = T.call_pure_extern("float32", "fmaf", T.cast(value, "float32"), scale, bias_shard[parameter_index])
-        scaled = T.min(T.max(value, T.float32(0)) * output_inv_scale, T.float32(127))
-        rounded = T.call_pure_extern("float32", "nearbyintf", scaled)
+        scale = combined_scale * scale_shard[parameter_index]
+        scaled_bias = bias_shard[parameter_index] * output_inv_scale
+        scaled = T.call_pure_extern("float32", "fmaf", T.cast(value, "float32"), scale, scaled_bias)
+        clamped = T.min(T.max(scaled, T.float32(0)), T.float32(127))
+        rounded = T.call_pure_extern("float32", "nearbyintf", clamped)
         return T.cast(T.call_pure_extern("int32", "int8_conv::requant_to_int", rounded), "int8")
 
     @T.macro
@@ -409,17 +518,21 @@ def conv_int8_bias_relu(
         cur_store_layout,
         cur_requant_store,
         cur_dequant_store,
+        wait_params=True,
     ):
-        T.s_waitcnt(0, "vmcnt")
+        if wait_params:
+            T.s_waitcnt(0, "vmcnt")
         activation_scale = ActivationScale[0]
         if use_dsl_matrix_store:
             cur_channels_per_wave = cur_block_n // 2
+            output_inv_scale = OutputInvScale[0]
+            combined_scale = activation_scale * output_inv_scale
             quantized = T.alloc_fragment((cur_half_m, cur_block_n), "int8")
             store_fragment = T.alloc_fragment((cur_half_m, cur_block_n), "int8")
             T.annotate_layout({store_fragment: cur_store_layout})
             for i, j in T.Parallel(cur_half_m, cur_block_n):
                 quantized[i, j] = requantize_value(
-                    accum[i, j], scale_shard, bias_shard, activation_scale, OutputInvScale[0], j, cur_channels_per_wave
+                    accum[i, j], scale_shard, bias_shard, combined_scale, output_inv_scale, j, cur_channels_per_wave
                 )
             T.copy(quantized, store_fragment)
             T.matrix_store(store_fragment, O[m_start, n_start], boundary=(check_m, check_n))
@@ -757,6 +870,9 @@ def conv_int8_bias_relu(
                     k_base = (block_iter * (steps & period_mask)) & period_mask
                     consume(a_shared, b_shared, accum, a, b, free, ready, weight_first, k_base)
                     T.call_extern("tl::set_prio<1>", dtype="void")
+                    if fixed_n_tile:
+                        if block_iter == 0:
+                            T.s_waitcnt(0, "vmcnt")
                     write_epilogue(
                         accum,
                         ActivationScale,
@@ -772,6 +888,7 @@ def conv_int8_bias_relu(
                         store_layout,
                         requant_store,
                         dequant_store,
+                        wait_params=not fixed_n_tile,
                     )
                     T.call_extern("tl::set_prio<0>", dtype="void")
             if hytis["lo_only"]:
@@ -850,6 +967,9 @@ def conv_int8_bias_relu(
                 k_base = (block_iter * (steps & period_mask)) & period_mask
                 consume(a_shared, b_shared, accum, a, b, free, ready, weight_first, k_base)
                 T.call_extern("tl::set_prio<1>", dtype="void")
+                if fixed_n_tile:
+                    if block_iter == 0:
+                        T.s_waitcnt(0, "vmcnt")
                 write_epilogue(
                     accum,
                     ActivationScale,
@@ -865,6 +985,7 @@ def conv_int8_bias_relu(
                     store_layout,
                     requant_store,
                     dequant_store,
+                    wait_params=not fixed_n_tile,
                 )
                 T.call_extern("tl::set_prio<0>", dtype="void")
 

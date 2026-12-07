@@ -65,3 +65,35 @@ B8_REQUANT_CASES = [
     pytest.param(5, 1, 128, 273, 256, 1, True, id="dsl-tails"),
     pytest.param(5, 3, 96, 135, 128, 1, True, id="tls-dsl-tails"),
 ]
+
+B8_STORE_TILES = [(128, 128), (128, 256), (256, 128), (256, 256)]
+
+# Adapted from B16_CHANNEL_TAIL_CASES for static INT8 (block_K=64, TLS weight fallback).
+B8_CHANNEL_TAIL_CASES = [
+    (16, 64, 3, False),
+    (32, 64, 3, True),
+    (48, 64, 1, False),
+    (96, 64, 3, True),
+    (80, 64, 5, False),
+    (127, 64, 1, False),
+    (129, 64, 3, False),
+    (32, 64, 7, False),
+    (63, 64, 3, False),
+    (97, 64, 3, True),
+]
+
+# Representative geometry matrix adapted from FILTER_SIZES / STRIDES / DILATIONS / PADDINGS.
+# (filter_size, stride, dilation, padding, align)
+B8_GEOMETRY_CASES = [
+    (1, 1, 1, 0, True),
+    (3, 1, 1, 1, True),
+    (3, 2, 1, 1, True),
+    (3, 1, 2, 2, True),
+    (3, 1, 3, 3, True),
+    (3, 2, 2, 1, True),
+    (5, 1, 1, 2, True),
+    (5, 2, 1, 2, True),
+    (5, 1, 2, 0, True),
+    (7, 1, 1, 3, True),
+    (7, 2, 1, 3, True),
+]

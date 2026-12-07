@@ -19,13 +19,21 @@ def auto_select_int8_schedule(
     use_matrix_load_filter: bool = True,
 ) -> dict:
     """Select 128 KiB full-LDS tile/K/stage/swizzle schedule for INT8 WASP."""
-    if oc % 256 != 0 and oc % 128 == 0:
-        tiles_256x128 = ((pixels + 255) // 256) * (oc // 128)
-        if tiles_256x128 < num_cus and ic % 256 == 0:
+    oc_rem = oc % 256
+    if 0 < oc_rem <= 128:
+        tiles_256x128 = ((pixels + 255) // 256) * ((oc + 127) // 128)
+        if tiles_256x128 < num_cus and ic % 256 == 0 and (not use_matrix_load_filter or oc % 128 == 0):
             block_m, block_n, block_k, num_stages = 128, 128, 256, 2
         else:
             block_m, block_n = 256, 128
-            block_k, num_stages = (128, 2) if ic % 128 == 0 else (64, 4)
+            if ic < 64:
+                block_k, num_stages = 64, 2
+            elif ic % 128 == 0:
+                block_k, num_stages = 128, 2
+            elif ic % 64 == 0:
+                block_k, num_stages = 64, 4
+            else:
+                block_k, num_stages = 128, 2
     else:
         tiles_256 = ((pixels + 255) // 256) * ((oc + 255) // 256)
         if (num_cus // 4) < tiles_256 < num_cus and ic % 256 == 0 and (not use_matrix_load_filter or oc % 128 == 0):
@@ -33,7 +41,10 @@ def auto_select_int8_schedule(
             block_m, block_n, block_k, num_stages = 128, 128, 256, 2
         else:
             block_m, block_n = 256, 256
-            if tiles_256 <= num_cus // 4 and ic % 64 == 0:
+            if ic < 64:
+                # Narrow stem (IC < 64): BK=64 halves K-padding waste (1.44x on Qwen3-Omni conv2d1).
+                block_k, num_stages = 64, 2
+            elif tiles_256 <= num_cus // 4 and ic % 64 == 0:
                 # Tiny batch (LO-only): 128x128 BK=64 4-stage delivered 2.08x speedup on sbx2.
                 block_k, num_stages = 64, 4
             elif ic % 128 == 0:

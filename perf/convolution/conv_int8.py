@@ -394,8 +394,24 @@ def conv_int8_bias_relu(
     if type(use_hytis) is not bool:
         raise ValueError("use_hytis must be a bool")
     threads = 768
-    channel_tiles = tl.cdiv(IC, block_K)
-    channel_pairs = channel_tiles // 2
+    full_channel_tiles = IC // block_K
+    has_channel_tail = IC % block_K != 0
+    channel_tiles = full_channel_tiles + int(has_channel_tail)
+    # MLS bypass_l1 (bps) requires every lane's global address to be 16-byte aligned.
+    # With B_mls viewed as (OC, samples * IC), IC % 16 == 0 guarantees both row stride
+    # (samples * IC) and per-sample offset (sample * IC) are 16B-aligned.
+    # Hybrid MLS + tail TLS is restricted to 2-stage pipelines; 4-stage persistent
+    # execution with mixed bypass_l1 MLS + L1-cached TLS triggers a TCP hitTest fault.
+    use_mls_full_channels = (
+        use_matrix_load_filter
+        and full_channel_tiles > 0
+        and IC % 16 == 0
+        and (not has_channel_tail or num_stages == 2)
+    )
+    use_hybrid_weight_load = use_mls_full_channels and has_channel_tail
+    use_matrix_load_filter = use_mls_full_channels and not has_channel_tail
+    stagger_tiles = full_channel_tiles if use_hybrid_weight_load else channel_tiles
+    channel_pairs = stagger_tiles // 2
     stagger_groups = min(k_stagger_groups, 1 << (channel_pairs.bit_length() - 1)) if k_stagger_groups and channel_pairs > 1 else 0
     samples = kernel_size * kernel_size
     steps = samples * channel_tiles
@@ -431,8 +447,6 @@ def conv_int8_bias_relu(
     dequant_store = f"int8_conv::dequant_store<{store_args}>"
     requant_store = f"int8_conv::requant_store<{store_args}>"
     channels_per_wave = block_N // 2
-    # A flattened MLS window must stay within the selected filter tap.
-    use_matrix_load_filter = use_matrix_load_filter and IC % block_K == 0
     if use_dsl_matrix_store and not requantize:
         raise ValueError("use_dsl_matrix_store requires INT8 output")
     parameters_per_lane = block_N // 32
@@ -469,7 +483,7 @@ def conv_int8_bias_relu(
     mmac_annotations = {"tl.hcu_mmac_lit": 0, "trans_c": 1}
     # The ready barriers track TLS completion through abarrier_seq.
     tls_annotations = {"no_implicit_async_commit_wait": 1}
-    if use_matrix_load_filter:
+    if use_mls_full_channels:
         # The transposed 32x64 B8 atom stays within the compact LDS plane.
         # The default 16x128 atom can introduce padding beyond 128 KiB.
         mls_annotations = {
@@ -585,12 +599,12 @@ def conv_int8_bias_relu(
         )
 
     @T.macro
-    def load_weight_raw(B, shared, n_start, channel, sample, slot, plane_stride=1):
+    def load_weight_raw(B_mls, B_tls, shared, n_start, channel, sample, slot, plane_stride=1, use_mls=True):
         load_slot = T.call_pure_extern("int32", "conv_wasp::scoped_k_base", slot * plane_stride)
-        if use_matrix_load_filter:
+        if use_mls:
             k_start = T.call_pure_extern("int32", "conv_wasp::scoped_k_base", sample * IC + channel * block_K)
             T.matrix_load(
-                B[n_start, k_start],
+                B_mls[n_start, k_start],
                 shared[load_slot, :, :],
                 boundary=(None, False),
                 bypass_l1=True,
@@ -598,7 +612,7 @@ def conv_int8_bias_relu(
             )
         else:
             T.filter_load(
-                B,
+                B_tls,
                 shared[load_slot, :, :],
                 output_channel=n_start,
                 coffset=T.call_pure_extern("int32", "conv_wasp::scoped_k_base", channel * (block_K // 64)),
@@ -608,7 +622,7 @@ def conv_int8_bias_relu(
 
     @T.macro
     def issue_stage(
-        A, B_filter, a0_shared, a1_shared, b_shared, m_start, n_start, channel, sample, step, cur_half_m, stride_a=1, stride_b=1
+        A, B_mls, B_tls, a0_shared, a1_shared, b_shared, m_start, n_start, channel, sample, step, cur_half_m, stride_a=1, stride_b=1, use_mls=True
     ):
         slot = step & stage_mask
         phase = (step >> phase_shift) & 1
@@ -620,7 +634,7 @@ def conv_int8_bias_relu(
 
             T.abarrier_try_wait(B_FREE_PING + 2 * slot, phase)
             T.abarrier_seq(B_READY_PING + 2 * slot)
-            load_weight_raw(B_filter, b_shared, n_start, channel, sample, slot, stride_b)
+            load_weight_raw(B_mls, B_tls, b_shared, n_start, channel, sample, slot, stride_b, use_mls)
             T.abarrier_arrive(B_READY_PING + 2 * slot)
 
             T.abarrier_try_wait(A1_FREE_PING + 2 * slot, phase)
@@ -631,7 +645,7 @@ def conv_int8_bias_relu(
             T.abarrier_try_wait(stage_free + slot, phase)
             T.abarrier_seq(stage_ready + slot)
             load_input_raw(A, a0_shared, m_start, channel, sample, slot, stride_a)
-            load_weight_raw(B_filter, b_shared, n_start, channel, sample, slot, stride_b)
+            load_weight_raw(B_mls, B_tls, b_shared, n_start, channel, sample, slot, stride_b, use_mls)
             load_input_raw(A, a1_shared, m_start + cur_half_m, channel, sample, slot, stride_a)
             T.abarrier_arrive(stage_ready + slot)
         T.sched_barrier(0)
@@ -990,8 +1004,53 @@ def conv_int8_bias_relu(
                 T.call_extern("tl::set_prio<0>", dtype="void")
 
     @T.macro
-    def produce_tile(A, B_filter, a0_s, a1_s, b_s, m_start, n_start, k_base, block_id, cur_half_m, allow_stagger, stride_a=1, stride_b=1):
-        if allow_stagger and stagger_groups > 1 and channel_tiles % 2 == 0:
+    def produce_tile(A, B_mls, B_tls, a0_s, a1_s, b_s, m_start, n_start, k_base, block_id, cur_half_m, allow_stagger, stride_a=1, stride_b=1):
+        if use_hybrid_weight_load:
+            # Main complete channel slices stay strictly inside each filter tap -> fast MLS (L1 bypass).
+            for channel in T.Serial(full_channel_tiles, annotations={"tl.hcu_loop_unroll_disable": True}):
+                load_channel = channel
+                if allow_stagger and stagger_groups > 1:
+                    shifted = channel // 2 + block_id // n_blocks % stagger_groups
+                    load_pair = T.if_then_else(shifted >= channel_pairs, shifted - channel_pairs, shifted)
+                    load_channel = T.if_then_else(channel < channel_pairs * 2, load_pair * 2 + channel % 2, channel)
+                for sample in T.unroll(samples):
+                    issue_stage(
+                        A,
+                        B_mls,
+                        B_tls,
+                        a0_s,
+                        a1_s,
+                        b_s,
+                        m_start,
+                        n_start,
+                        load_channel,
+                        sample,
+                        k_base + channel * samples + sample,
+                        cur_half_m,
+                        stride_a,
+                        stride_b,
+                        True,
+                    )
+            # Final partial channel slice uses TLS filter_load for per-tap zero padding.
+            for sample in T.unroll(samples):
+                issue_stage(
+                    A,
+                    B_mls,
+                    B_tls,
+                    a0_s,
+                    a1_s,
+                    b_s,
+                    m_start,
+                    n_start,
+                    full_channel_tiles,
+                    sample,
+                    k_base + full_channel_tiles * samples + sample,
+                    cur_half_m,
+                    stride_a,
+                    stride_b,
+                    False,
+                )
+        elif allow_stagger and stagger_groups > 1 and channel_tiles % 2 == 0:
             k_offset = block_id // n_blocks % stagger_groups
             for pair in T.Serial(channel_pairs, annotations={"tl.hcu_loop_unroll_disable": True}):
                 shifted = pair + k_offset
@@ -999,7 +1058,8 @@ def conv_int8_bias_relu(
                 for pair_step in T.unroll(2):
                     issue_stage(
                         A,
-                        B_filter,
+                        B_mls,
+                        B_tls,
                         a0_s,
                         a1_s,
                         b_s,
@@ -1011,6 +1071,7 @@ def conv_int8_bias_relu(
                         cur_half_m,
                         stride_a,
                         stride_b,
+                        use_matrix_load_filter,
                     )
         else:
             for channel in T.Serial(channel_tiles, annotations={"tl.hcu_loop_unroll_disable": True}):
@@ -1024,7 +1085,8 @@ def conv_int8_bias_relu(
                 for sample in T.unroll(samples):
                     issue_stage(
                         A,
-                        B_filter,
+                        B_mls,
+                        B_tls,
                         a0_s,
                         a1_s,
                         b_s,
@@ -1036,14 +1098,16 @@ def conv_int8_bias_relu(
                         cur_half_m,
                         stride_a,
                         stride_b,
+                        use_matrix_load_filter,
                     )
 
     @T.macro
     def run_wasp(A, B, ActivationScale, WeightScale, Bias, OutputInvScale, O):
-        if use_matrix_load_filter:
-            B_filter = T.view(B, (OC, samples * IC))
+        if use_mls_full_channels:
+            B_mls = T.view(B, (OC, samples * IC))
         else:
-            B_filter = B
+            B_mls = B
+        B_tls = B
         with T.Kernel(grid_size, threads=threads) as raw_block_id:
             # Raw ID parity selects the die. Give each die's consecutive
             # groups of n_blocks CTAs all OC tiles of one M tile.
@@ -1102,7 +1166,7 @@ def conv_int8_bias_relu(
                             tile_m, tile_n = _map_tile_id_tir(tile_id, m_blocks, n_blocks, tile_layout_kind, tile_layout_gs)
                             k_base = (block_iter * (steps & period_mask)) & period_mask
                             produce_tile(
-                                A, B_filter, a0_shared, a1_shared, b_shared, tile_m * block_M, tile_n * block_N, k_base, block_id, half_M, True
+                                A, B_mls, B_tls, a0_shared, a1_shared, b_shared, tile_m * block_M, tile_n * block_N, k_base, block_id, half_M, True
                             )
                     if hytis["lo_only"]:
                         parent_id = block_id // hytis["factor"]
@@ -1113,7 +1177,7 @@ def conv_int8_bias_relu(
                         l2_m_start = parent_m * block_M + sub_m * hytis["l2_block_m"]
                         l2_n_start = parent_n * block_N + sub_n * l2_bn
                         produce_tile(
-                            A, B_filter, a0_l2_shared, a1_l2_shared, b_l2_shared, l2_m_start, l2_n_start, 0, block_id, l2_hm, False, 1, 1
+                            A, B_mls, B_tls, a0_l2_shared, a1_l2_shared, b_l2_shared, l2_m_start, l2_n_start, 0, block_id, l2_hm, False, 1, 1
                         )
                     elif block_id < hytis["n2_tiles"]:
                         parent_id = hytis["n1_tiles"] + block_id // hytis["factor"]
@@ -1126,7 +1190,8 @@ def conv_int8_bias_relu(
                         l2_k_base = (hytis["n1_waves"] * (steps & period_mask)) & period_mask
                         produce_tile(
                             A,
-                            B_filter,
+                            B_mls,
+                            B_tls,
                             a0_l2_shared,
                             a1_l2_shared,
                             b_l2_shared,
@@ -1145,7 +1210,7 @@ def conv_int8_bias_relu(
                         tile_m, tile_n = _map_tile_id_tir(tile_id, m_blocks, n_blocks, tile_layout_kind, tile_layout_gs)
                         k_base = (block_iter * (steps & period_mask)) & period_mask
                         produce_tile(
-                            A, B_filter, a0_shared, a1_shared, b_shared, tile_m * block_M, tile_n * block_N, k_base, block_id, half_M, True
+                            A, B_mls, B_tls, a0_shared, a1_shared, b_shared, tile_m * block_M, tile_n * block_N, k_base, block_id, half_M, True
                         )
             elif tx < 512:
                 T.set_max_nreg(244, 0)

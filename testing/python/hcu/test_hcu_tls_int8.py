@@ -5,9 +5,11 @@
 import pytest
 
 from perf.convolution.conv_int8 import (
+    _int8_geometry,
     _map_tile_id_py,
     _plan_int8_hytis_tail,
     _select_adaptive_tile_layout,
+    conv_int8_bias_relu,
 )
 from perf.convolution.conv_int8_api import auto_select_int8_schedule
 
@@ -89,3 +91,128 @@ def test_auto_select_int8_schedule():
     assert cfg_tiny["block_K"] == 64 and cfg_tiny["num_stages"] == 4
     assert cfg_tiny["use_hytis"] is True
     assert cfg_tiny["group_oc_tiles_on_die"] is False
+
+
+def test_auto_select_int8_schedule_extended_branches():
+    # OC % 256 != 0 and OC % 128 == 0: large batch -> 256x128 BK=128 2s + die swizzle (96 % 6 == 0).
+    cfg_oc384 = auto_select_int8_schedule(256 * 7 * 7, 512, 384, 96)
+    assert (cfg_oc384["block_M"], cfg_oc384["block_N"]) == (256, 128)
+    assert (cfg_oc384["block_K"], cfg_oc384["num_stages"]) == (128, 2)
+    assert cfg_oc384["use_hytis"] is True
+    assert cfg_oc384["group_oc_tiles_on_die"] is True
+
+    # OC=128 with IC=192 (not divisible by 128) -> 256x128 BK=64 4s, single OC tile -> no die swizzle.
+    cfg_oc128_ic192 = auto_select_int8_schedule(256 * 7 * 7, 192, 128, 96)
+    assert (cfg_oc128_ic192["block_M"], cfg_oc128_ic192["block_N"]) == (256, 128)
+    assert (cfg_oc128_ic192["block_K"], cfg_oc128_ic192["num_stages"]) == (64, 4)
+    assert cfg_oc128_ic192["group_oc_tiles_on_die"] is False
+
+    # OC=384 with small tile count (< num_cus) and IC % 256 == 0 -> Route A 128x128 BK=256 2s.
+    cfg_oc384_small = auto_select_int8_schedule(16 * 7 * 7, 512, 384, 96)
+    assert (cfg_oc384_small["block_M"], cfg_oc384_small["block_N"]) == (128, 128)
+    assert (cfg_oc384_small["block_K"], cfg_oc384_small["num_stages"]) == (256, 2)
+    assert cfg_oc384_small["group_oc_tiles_on_die"] is False
+
+    # Large batch with IC % 128 != 0 and IC % 64 == 0 -> 256x256 BK=64 4s.
+    cfg_ic192 = auto_select_int8_schedule(512 * 14 * 14, 192, 256, 96)
+    assert (cfg_ic192["block_M"], cfg_ic192["block_N"]) == (256, 256)
+    assert (cfg_ic192["block_K"], cfg_ic192["num_stages"]) == (64, 4)
+
+    # Large batch with non-64-aligned IC -> 256x256 BK=128 2s (falls back to TLS weights in kernel).
+    cfg_ic96 = auto_select_int8_schedule(512 * 14 * 14, 96, 256, 96)
+    assert (cfg_ic96["block_M"], cfg_ic96["block_N"]) == (256, 256)
+    assert (cfg_ic96["block_K"], cfg_ic96["num_stages"]) == (128, 2)
+
+    # Route A guard on OC % 128 != 0 when use_matrix_load_filter=True vs False.
+    # OC=400 (400 % 256 = 144 > 128) stays 256x256 when MLS guard blocks Route A.
+    cfg_mls_guard = auto_select_int8_schedule(128 * 7 * 7, 512, 400, 96, use_matrix_load_filter=True)
+    assert (cfg_mls_guard["block_M"], cfg_mls_guard["block_N"]) == (256, 256)
+    cfg_tls_route_a = auto_select_int8_schedule(128 * 7 * 7, 512, 400, 96, use_matrix_load_filter=False)
+    assert (cfg_tls_route_a["block_M"], cfg_tls_route_a["block_N"]) == (128, 128)
+    assert (cfg_tls_route_a["block_K"], cfg_tls_route_a["num_stages"]) == (256, 2)
+
+    # P1-C: 0 < OC % 256 <= 128 (e.g. SDXL OC=320, OC=272) selects 256x128 to reduce N padding waste.
+    cfg_sdxl320 = auto_select_int8_schedule(2 * 128 * 128, 320, 320, 96)
+    assert (cfg_sdxl320["block_M"], cfg_sdxl320["block_N"]) == (256, 128)
+    assert (cfg_sdxl320["block_K"], cfg_sdxl320["num_stages"]) == (64, 4)
+    cfg_oc272 = auto_select_int8_schedule(128 * 7 * 7, 512, 272, 96, use_matrix_load_filter=True)
+    assert (cfg_oc272["block_M"], cfg_oc272["block_N"]) == (256, 128)
+    assert (cfg_oc272["block_K"], cfg_oc272["num_stages"]) == (128, 2)
+
+    # P1-A: narrow stem IC < 64 (e.g. Qwen3-Omni conv2d1 IC=1 -> OC=480, RGB IC=3 -> OC=64) selects BK=64 2s.
+    cfg_conv2d1 = auto_select_int8_schedule(16 * 64 * 50, 1, 480, 96)
+    assert (cfg_conv2d1["block_M"], cfg_conv2d1["block_N"]) == (256, 256)
+    assert (cfg_conv2d1["block_K"], cfg_conv2d1["num_stages"]) == (64, 2)
+    cfg_rgb = auto_select_int8_schedule(16 * 64 * 64, 3, 64, 96)
+    assert (cfg_rgb["block_M"], cfg_rgb["block_N"]) == (256, 128)
+    assert (cfg_rgb["block_K"], cfg_rgb["num_stages"]) == (64, 2)
+
+    # Non-aligned medium/large IC (e.g. Qwen3-Omni conv2d2 IC=480 -> OC=480) keeps BK=128 2s.
+    cfg_conv2d2 = auto_select_int8_schedule(32 * 32 * 25, 480, 480, 96)
+    assert (cfg_conv2d2["block_M"], cfg_conv2d2["block_N"]) == (256, 256)
+    assert (cfg_conv2d2["block_K"], cfg_conv2d2["num_stages"]) == (128, 2)
+
+    # die_swizzle across num_cus in {48, 96, 192} and wide OC=1536 / 4096.
+    assert auto_select_int8_schedule(96 * 128, 512, 1536, 48)["group_oc_tiles_on_die"] is False
+    assert auto_select_int8_schedule(96 * 128, 512, 1536, 96)["group_oc_tiles_on_die"] is True
+    assert auto_select_int8_schedule(96 * 128, 512, 1536, 192)["group_oc_tiles_on_die"] is True
+    assert auto_select_int8_schedule(64 * 14 * 14, 256, 4096, 96)["group_oc_tiles_on_die"] is True
+    assert auto_select_int8_schedule(64 * 14 * 14, 256, 4096, 192)["group_oc_tiles_on_die"] is True
+    assert auto_select_int8_schedule(64 * 14 * 14, 256, 1280, 96)["group_oc_tiles_on_die"] is False
+
+
+@pytest.mark.parametrize(
+    "rem,block_n,allow_m64,expected",
+    [
+        (0, 256, True, None),
+        (8, 256, True, (64, 128, 8, 64)),
+        (12, 256, True, (64, 128, 8, 96)),
+        (13, 256, True, (128, 128, 4, 52)),
+        (16, 256, True, (128, 128, 4, 64)),
+        (24, 256, True, (128, 128, 4, 96)),
+        (25, 256, True, None),
+        (12, 256, False, (128, 128, 4, 48)),
+        (12, 128, True, (64, 128, 4, 48)),
+        (24, 128, True, (64, 128, 4, 96)),
+        (25, 128, True, (128, 128, 2, 50)),
+        (48, 128, True, (128, 128, 2, 96)),
+        (49, 128, True, None),
+        (12, 128, False, (128, 128, 2, 24)),
+    ],
+)
+def test_plan_int8_hytis_tail_boundaries(rem, block_n, allow_m64, expected):
+    plan = _plan_int8_hytis_tail(96 + rem, 96, 256, block_n, True, 2, allow_m64=allow_m64)
+    if expected is None:
+        assert plan is None
+    else:
+        l2_m, l2_n, factor, n2_tiles = expected
+        assert plan is not None
+        assert (plan["l2_block_m"], plan["l2_block_n"], plan["factor"], plan["n2_tiles"]) == (
+            l2_m,
+            l2_n,
+            factor,
+            n2_tiles,
+        )
+        assert plan["l2_half_m"] == l2_m // 2
+        assert plan["lo_only"] is False
+
+
+def test_conv_int8_parameter_guards():
+    with pytest.raises(ValueError, match="1x1 filter"):
+        conv_int8_bias_relu(1, 8, 8, 128, 128, kernel_size=3, k_stagger_groups=2)
+    with pytest.raises(ValueError, match="power of two"):
+        conv_int8_bias_relu(1, 8, 8, 128, 128, kernel_size=1, k_stagger_groups=3)
+    with pytest.raises(ValueError, match="128 KiB"):
+        conv_int8_bias_relu(1, 8, 8, 256, 256, block_M=256, block_N=256, block_K=256, num_stages=2)
+    with pytest.raises(ValueError, match="128 KiB"):
+        conv_int8_bias_relu(1, 8, 8, 128, 256, block_M=256, block_N=256, block_K=128, num_stages=4)
+    with pytest.raises(ValueError, match="INT8 output"):
+        conv_int8_bias_relu(1, 8, 8, 128, 256, requantize=False, use_dsl_matrix_store=True)
+    with pytest.raises(ValueError, match="block_M=128/256"):
+        conv_int8_bias_relu(1, 8, 8, 128, 256, block_M=64)
+    with pytest.raises(ValueError, match="num_stages"):
+        conv_int8_bias_relu(1, 8, 8, 128, 256, num_stages=3)
+    with pytest.raises(ValueError, match="static integers"):
+        _int8_geometry(0, 8, 8, 64, 64, 3, 1, 1, None)
+    with pytest.raises(ValueError, match="overflow"):
+        _int8_geometry(1, 8, 8, 20000, 64, 3, 1, 1, None)

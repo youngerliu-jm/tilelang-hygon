@@ -212,6 +212,229 @@ TL_DEVICE void requant_store_m32(const int32_t *src, const float *weight_scale,
 """
 
 
+INT8_STEM_MMAC_SOURCE = r"""
+#include <tl_templates/hcu/core.hpp>
+namespace int8_mmac_stem {
+
+using i32x2_t = int32_t __attribute__((ext_vector_type(2)));
+using i32x4_t = int32_t __attribute__((ext_vector_type(4)));
+
+TL_DEVICE uint32_t pack4_i8(int8_t b0, int8_t b1, int8_t b2, int8_t b3) {
+  return static_cast<uint32_t>(static_cast<uint8_t>(b0)) |
+         (static_cast<uint32_t>(static_cast<uint8_t>(b1)) << 8) |
+         (static_cast<uint32_t>(static_cast<uint8_t>(b2)) << 16) |
+         (static_cast<uint32_t>(static_cast<uint8_t>(b3)) << 24);
+}
+
+// Lightweight non-WASP BK=32 MMAC kernel for 3x3 IC=1 stem convolutions:
+// - Single-step 16x16x32 INT8 MMAC (K=9 packed into k=0..8, k=9..31 zero).
+// - Each Wave64 holds its assigned N-tiles' packed weights in VGPRs.
+// - Scales and biases live in LDS (16-way broadcast -> 0 bank conflicts).
+// - Output C uses lit=1, lts=0 layout so each lane holds 4 contiguous OC
+//   channels for direct coalesced global stores.
+template <int N, int H, int W, int OC, int OH, int OW, int STRIDE, int PAD,
+          int THREADS, int WAVES_PER_M, bool REQUANT>
+TL_DEVICE void conv3x3_ic1_mmac_bk32_kernel(
+    const int8_t *__restrict__ A,
+    const int8_t *__restrict__ B,
+    const float *__restrict__ ActivationScale,
+    const float *__restrict__ WeightScale,
+    const float *__restrict__ Bias,
+    const float *__restrict__ OutputInvScale,
+    void *__restrict__ O_void,
+    int grid_size) {
+  static_assert(THREADS % 64 == 0);
+  constexpr int WAVES_PER_CTA = THREADS / 64;
+  static_assert(WAVES_PER_CTA % WAVES_PER_M == 0);
+  constexpr int M_GROUPS_PER_CTA = WAVES_PER_CTA / WAVES_PER_M;
+  constexpr int M = N * OH * OW;
+  constexpr int M_TILES = (M + 15) / 16;
+  constexpr int TOTAL_N_TILES = (OC + 15) / 16;
+  constexpr int N_TILES_PER_WAVE = (TOTAL_N_TILES + WAVES_PER_M - 1) / WAVES_PER_M;
+  constexpr int OC_PAD = TOTAL_N_TILES * 16;
+
+  __shared__ __align__(16) float scale_lds[OC_PAD];
+  __shared__ __align__(16) float bias_lds[OC_PAD];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 63;
+  const int lane_m = lane & 15;
+  const int k_group = lane >> 4;
+  const int wave_in_cta = tid >> 6;
+  const int m_group_in_cta = wave_in_cta / WAVES_PER_M;
+  const int n_wave_idx = wave_in_cta % WAVES_PER_M;
+  const int bid = static_cast<int>(blockIdx.x);
+
+  const float act_scale = ActivationScale[0];
+  const float out_inv_scale = REQUANT ? OutputInvScale[0] : 1.0f;
+  const float comb_scale = REQUANT ? (act_scale * out_inv_scale) : act_scale;
+
+  for (int oc = tid; oc < OC_PAD; oc += THREADS) {
+    if (oc < OC) {
+      scale_lds[oc] = comb_scale * WeightScale[oc];
+      bias_lds[oc] = REQUANT ? (Bias[oc] * out_inv_scale) : Bias[oc];
+    } else {
+      scale_lds[oc] = 0.0f;
+      bias_lds[oc] = 0.0f;
+    }
+  }
+  __syncthreads();
+
+  const int n_tile_start = n_wave_idx * N_TILES_PER_WAVE;
+  i32x2_t b_frags[N_TILES_PER_WAVE];
+  #pragma unroll
+  for (int t = 0; t < N_TILES_PER_WAVE; ++t) {
+    const int nt = n_tile_start + t;
+    const int oc = nt * 16 + lane_m;
+    i32x2_t bf = {0, 0};
+    if (nt < TOTAL_N_TILES && oc < OC && k_group < 2) {
+      const int8_t *wptr = B + oc * 9;
+      if (k_group == 0) {
+        bf[0] = static_cast<int32_t>(pack4_i8(wptr[0], wptr[1], wptr[2], wptr[3]));
+        bf[1] = static_cast<int32_t>(pack4_i8(wptr[4], wptr[5], wptr[6], wptr[7]));
+      } else {
+        bf[0] = static_cast<int32_t>(pack4_i8(wptr[8], 0, 0, 0));
+        bf[1] = 0;
+      }
+    }
+    b_frags[t] = bf;
+  }
+
+  const int total_m_groups = grid_size * M_GROUPS_PER_CTA;
+  const int init_m_tile = bid * M_GROUPS_PER_CTA + m_group_in_cta;
+
+  for (int mt = init_m_tile; mt < M_TILES; mt += total_m_groups) {
+    const int m = mt * 16 + lane_m;
+    i32x2_t a_frag = {0, 0};
+    if (m < M && k_group < 2) {
+      const int ow = m % OW;
+      const int tmp = m / OW;
+      const int oh = tmp % OH;
+      const int n = tmp / OH;
+      const int ih0 = oh * STRIDE - PAD;
+      const int iw0 = ow * STRIDE - PAD;
+      const int8_t *a_batch = A + static_cast<int64_t>(n) * (H * W);
+      auto load_a = [&](int ih, int iw) -> int8_t {
+        if (static_cast<unsigned>(ih) < static_cast<unsigned>(H) &&
+            static_cast<unsigned>(iw) < static_cast<unsigned>(W)) {
+          return a_batch[ih * W + iw];
+        }
+        return 0;
+      };
+      if (k_group == 0) {
+        const int8_t a00 = load_a(ih0 + 0, iw0 + 0);
+        const int8_t a01 = load_a(ih0 + 0, iw0 + 1);
+        const int8_t a02 = load_a(ih0 + 0, iw0 + 2);
+        const int8_t a10 = load_a(ih0 + 1, iw0 + 0);
+        const int8_t a11 = load_a(ih0 + 1, iw0 + 1);
+        const int8_t a12 = load_a(ih0 + 1, iw0 + 2);
+        const int8_t a20 = load_a(ih0 + 2, iw0 + 0);
+        const int8_t a21 = load_a(ih0 + 2, iw0 + 1);
+        a_frag[0] = static_cast<int32_t>(pack4_i8(a00, a01, a02, a10));
+        a_frag[1] = static_cast<int32_t>(pack4_i8(a11, a12, a20, a21));
+      } else {
+        const int8_t a22 = load_a(ih0 + 2, iw0 + 2);
+        a_frag[0] = static_cast<int32_t>(pack4_i8(a22, 0, 0, 0));
+        a_frag[1] = 0;
+      }
+    }
+
+    const int64_t row_off = static_cast<int64_t>(m) * OC;
+
+    #pragma unroll
+    for (int t0 = 0; t0 < N_TILES_PER_WAVE; t0 += 4) {
+      i32x4_t acc[4];
+      #pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        const int t = t0 + u;
+        if (t < N_TILES_PER_WAVE && (n_tile_start + t) < TOTAL_N_TILES) {
+          i32x4_t zero = {0, 0, 0, 0};
+          acc[u] = __builtin_hcu_mmac_i32_16x16x32_i8_lit_clamp_lts(
+              a_frag, b_frags[t], zero, 1, 0, 0);
+        }
+      }
+
+      #pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        const int t = t0 + u;
+        const int nt = n_tile_start + t;
+        if (t < N_TILES_PER_WAVE && nt < TOTAL_N_TILES) {
+          const int oc_base = nt * 16 + k_group * 4;
+          const float4 sc = *reinterpret_cast<const float4 *>(&scale_lds[oc_base]);
+          const float4 bi = *reinterpret_cast<const float4 *>(&bias_lds[oc_base]);
+          if (m < M) {
+            if constexpr (REQUANT) {
+              auto conv_rq = [](int32_t v, float s, float b) -> float {
+                const float val = fmaf(static_cast<float>(v), s, b);
+                float clamped;
+                asm("v_med3_f32 %0, %1, 0, %2" : "=v"(clamped) : "v"(val), "s"(127.0f));
+                return nearbyintf(clamped);
+              };
+              unsigned bytes;
+              asm("v_cvt_pk_i8_f32 %0, %1, %2, 0" : "=v"(bytes)
+                  : "v"(conv_rq(acc[u][0], sc.x, bi.x)),
+                    "v"(conv_rq(acc[u][1], sc.y, bi.y)));
+              asm("v_cvt_pk_i8_f32 %0, %1, %2, %3 op_sel:[0,0,0,1]" : "=v"(bytes)
+                  : "v"(conv_rq(acc[u][2], sc.z, bi.z)),
+                    "v"(conv_rq(acc[u][3], sc.w, bi.w)),
+                    "v"(bytes));
+              int8_t *out_ptr = reinterpret_cast<int8_t *>(O_void) + row_off + oc_base;
+              if constexpr (OC % 4 == 0) {
+                if (oc_base + 4 <= OC) {
+                  *reinterpret_cast<unsigned int *>(out_ptr) = bytes;
+                }
+              } else {
+                if (oc_base + 4 <= OC) {
+                  *reinterpret_cast<unsigned int *>(out_ptr) = bytes;
+                } else if (oc_base < OC) {
+                  #pragma unroll
+                  for (int c = 0; c < 4; ++c) {
+                    if (oc_base + c < OC) {
+                      out_ptr[c] = static_cast<int8_t>((bytes >> (c * 8)) & 0xffu);
+                    }
+                  }
+                }
+              }
+            } else {
+              const float v0 = fmaf(static_cast<float>(acc[u][0]), sc.x, bi.x);
+              const float v1 = fmaf(static_cast<float>(acc[u][1]), sc.y, bi.y);
+              const float v2 = fmaf(static_cast<float>(acc[u][2]), sc.z, bi.z);
+              const float v3 = fmaf(static_cast<float>(acc[u][3]), sc.w, bi.w);
+              ::tl::half_t h[4] = {
+                  static_cast<::tl::half_t>(max(v0, 0.0f)),
+                  static_cast<::tl::half_t>(max(v1, 0.0f)),
+                  static_cast<::tl::half_t>(max(v2, 0.0f)),
+                  static_cast<::tl::half_t>(max(v3, 0.0f)),
+              };
+              ::tl::half_t *out_ptr = reinterpret_cast<::tl::half_t *>(O_void) + row_off + oc_base;
+              if constexpr (OC % 4 == 0) {
+                if (oc_base + 4 <= OC) {
+                  *reinterpret_cast<uint64_t *>(out_ptr) = *reinterpret_cast<uint64_t *>(h);
+                }
+              } else {
+                if (oc_base + 4 <= OC) {
+                  *reinterpret_cast<uint64_t *>(out_ptr) = *reinterpret_cast<uint64_t *>(h);
+                } else if (oc_base < OC) {
+                  #pragma unroll
+                  for (int c = 0; c < 4; ++c) {
+                    if (oc_base + c < OC) {
+                      out_ptr[c] = h[c];
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+}  // namespace int8_mmac_stem
+"""
+
+
 def _int8_geometry(n, h, w, ic, oc, kernel_size, stride, dilation, padding):
     if any(type(extent) is not int or not 1 <= extent <= 65535 for extent in (n, h, w, ic, oc)):
         raise ValueError("TLS N/H/W/IC/OC must be static integers in [1, 65535]")
@@ -1279,6 +1502,100 @@ def conv_int8_bias_relu(
         run_wasp(A, B, ActivationScale, WeightScale, Bias, ActivationScale, O)
 
     return kernel_wasp
+
+
+@tl.jit(out_idx=[-1])
+def conv_int8_stem_mmac_bias_relu(
+    N: int,
+    H: int,
+    W: int,
+    IC: int,
+    OC: int,
+    *,
+    kernel_size: int = 3,
+    stride: int = 1,
+    dilation: int = 1,
+    padding: int | None = None,
+    num_persistent_blocks: int = 48,
+    requantize: bool = False,
+    waves_per_m: int = 4,
+):
+    """Compile lightweight non-WASP BK=32 MMAC kernel for 3x3 IC=1 stem convolutions."""
+    padding, OH, OW = _int8_geometry(N, H, W, IC, OC, kernel_size, stride, dilation, padding)
+    if IC != 1 or kernel_size != 3 or dilation != 1:
+        raise ValueError("INT8 stem_mmac kernel requires IC=1, kernel_size=3, and dilation=1")
+    if type(num_persistent_blocks) is not int or num_persistent_blocks <= 0:
+        raise ValueError("num_persistent_blocks must be a positive integer")
+    if type(waves_per_m) is not int or waves_per_m not in (1, 2, 4):
+        raise ValueError("waves_per_m must be 1, 2, or 4")
+    oc_pad = tl.cdiv(OC, 16) * 16
+    if 2 * oc_pad * 4 > 65536:
+        raise ValueError("INT8 stem_mmac LDS scale/bias table exceeds 64 KiB")
+
+    M = N * OH * OW
+    m_tiles = tl.cdiv(M, 16)
+    threads = 256
+    grid_size = min(m_tiles, num_persistent_blocks * 8)
+    fn_name = (
+        f"int8_mmac_stem::conv3x3_ic1_mmac_bk32_kernel"
+        f"<{N}, {H}, {W}, {OC}, {OH}, {OW}, {stride}, {padding}, "
+        f"{threads}, {waves_per_m}, {str(bool(requantize)).lower()}>"
+    )
+
+    if requantize:
+
+        @T.prim_func
+        def kernel_stem_mmac_int8(
+            A: T.Tensor((N, H, W, 1), "int8"),
+            B: T.Tensor((OC, 3, 3, 1), "int8"),
+            ActivationScale: T.Tensor((1,), "float32"),
+            WeightScale: T.Tensor((OC,), "float32"),
+            Bias: T.Tensor((OC,), "float32"),
+            OutputInvScale: T.Tensor((1,), "float32"),
+            O: T.Tensor((M, OC), "int8"),
+        ):
+            with T.Kernel(grid_size, threads=threads) as _bid:
+                with T.attr(0, "pragma_import_c", INT8_STEM_MMAC_SOURCE):
+                    T.call_extern(
+                        fn_name,
+                        A.data,
+                        B.data,
+                        ActivationScale.data,
+                        WeightScale.data,
+                        Bias.data,
+                        OutputInvScale.data,
+                        O.data,
+                        grid_size,
+                        dtype="void",
+                    )
+
+        return kernel_stem_mmac_int8
+
+    @T.prim_func
+    def kernel_stem_mmac_fp16(
+        A: T.Tensor((N, H, W, 1), "int8"),
+        B: T.Tensor((OC, 3, 3, 1), "int8"),
+        ActivationScale: T.Tensor((1,), "float32"),
+        WeightScale: T.Tensor((OC,), "float32"),
+        Bias: T.Tensor((OC,), "float32"),
+        O: T.Tensor((M, OC), "float16"),
+    ):
+        with T.Kernel(grid_size, threads=threads) as _bid:
+            with T.attr(0, "pragma_import_c", INT8_STEM_MMAC_SOURCE):
+                T.call_extern(
+                    fn_name,
+                    A.data,
+                    B.data,
+                    ActivationScale.data,
+                    WeightScale.data,
+                    Bias.data,
+                    ActivationScale.data,
+                    O.data,
+                    grid_size,
+                    dtype="void",
+                )
+
+    return kernel_stem_mmac_fp16
 
 
 def conv2d_int8_bias_relu(*args, **kwargs):

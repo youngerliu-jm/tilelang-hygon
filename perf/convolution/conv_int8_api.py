@@ -6,7 +6,7 @@ from functools import lru_cache
 
 import torch
 
-from perf.convolution.conv_int8 import _int8_geometry, conv_int8_bias_relu
+from perf.convolution.conv_int8 import _int8_geometry, conv_int8_bias_relu, conv_int8_stem_mmac_bias_relu
 from perf.convolution.conv_wasp_api import _resolve_hcu_device
 
 
@@ -17,6 +17,8 @@ def auto_select_int8_schedule(
     num_cus: int,
     *,
     use_matrix_load_filter: bool = True,
+    kernel_size: int = 3,
+    dilation: int = 1,
 ) -> dict:
     """Select 128 KiB full-LDS tile/K/stage/swizzle schedule for INT8 WASP."""
     oc_rem = oc % 256
@@ -59,6 +61,7 @@ def auto_select_int8_schedule(
     n_blocks = (oc + block_n - 1) // block_n
     total_blocks = m_blocks * n_blocks
     die_swizzle = num_cus >= 96 and n_blocks > 1 and total_blocks >= num_cus and (num_cus % (2 * n_blocks) == 0)
+    kernel_variant = "stem_mmac" if (ic == 1 and kernel_size == 3 and dilation == 1 and oc <= 512) else "wasp"
     return dict(
         block_M=block_m,
         block_N=block_n,
@@ -66,6 +69,7 @@ def auto_select_int8_schedule(
         num_stages=num_stages,
         use_hytis=True,
         group_oc_tiles_on_die=die_swizzle,
+        kernel_variant=kernel_variant,
     )
 
 
@@ -73,6 +77,12 @@ def auto_select_int8_schedule(
 def _cached_kernel(device_index, shape, **options):
     with torch.cuda.device(device_index):
         return conv_int8_bias_relu(*shape, **options)
+
+
+@lru_cache(maxsize=128)
+def _cached_stem_mmac_kernel(device_index, shape, **options):
+    with torch.cuda.device(device_index):
+        return conv_int8_stem_mmac_bias_relu(*shape, **options)
 
 
 def get_conv_int8_kernel(
@@ -98,6 +108,8 @@ def get_conv_int8_kernel(
     group_oc_tiles_on_die: bool = False,
     use_hytis: bool = False,
     auto_schedule: bool = False,
+    kernel_variant: str | None = None,
+    waves_per_m: int = 4,
     device: torch.device | str | int | None = None,
 ):
     """Return a compiled kernel specialized to the static NHWC shape and device.
@@ -119,7 +131,13 @@ def get_conv_int8_kernel(
         num_persistent_blocks = props.multi_processor_count
     if auto_schedule:
         auto_cfg = auto_select_int8_schedule(
-            N * oh * ow, IC, OC, num_persistent_blocks, use_matrix_load_filter=use_matrix_load_filter
+            N * oh * ow,
+            IC,
+            OC,
+            num_persistent_blocks,
+            use_matrix_load_filter=use_matrix_load_filter,
+            kernel_size=kernel_size,
+            dilation=dilation,
         )
         block_M = auto_cfg["block_M"]
         block_N = auto_cfg["block_N"]
@@ -127,6 +145,23 @@ def get_conv_int8_kernel(
         num_stages = auto_cfg["num_stages"]
         use_hytis = True
         group_oc_tiles_on_die = group_oc_tiles_on_die or auto_cfg["group_oc_tiles_on_die"]
+        if kernel_variant is None:
+            kernel_variant = auto_cfg["kernel_variant"]
+    resolved_variant = "wasp" if kernel_variant is None else kernel_variant
+    if resolved_variant == "stem_mmac":
+        return _cached_stem_mmac_kernel(
+            device_index,
+            (N, H, W, IC, OC),
+            kernel_size=kernel_size,
+            stride=stride,
+            dilation=dilation,
+            padding=padding,
+            num_persistent_blocks=num_persistent_blocks,
+            requantize=requantize,
+            waves_per_m=waves_per_m,
+        )
+    if resolved_variant != "wasp":
+        raise ValueError(f"unsupported INT8 kernel_variant: {resolved_variant!r}")
     return _cached_kernel(
         device_index,
         (N, H, W, IC, OC),

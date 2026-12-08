@@ -10,6 +10,7 @@ from perf.convolution.conv_int8 import (
     _plan_int8_hytis_tail,
     _select_adaptive_tile_layout,
     conv_int8_bias_relu,
+    conv_int8_stem_mmac_bias_relu,
 )
 from perf.convolution.conv_int8_api import auto_select_int8_schedule
 
@@ -139,13 +140,19 @@ def test_auto_select_int8_schedule_extended_branches():
     assert (cfg_oc272["block_M"], cfg_oc272["block_N"]) == (256, 128)
     assert (cfg_oc272["block_K"], cfg_oc272["num_stages"]) == (128, 2)
 
-    # P1-A: narrow stem IC < 64 (e.g. Qwen3-Omni conv2d1 IC=1 -> OC=480, RGB IC=3 -> OC=64) selects BK=64 2s.
+    # P1-A / P3-MMAC: narrow stem IC=1 3x3 dilation=1 OC<=512 routes to stem_mmac;
+    # other narrow stems (e.g. RGB IC=3, dilation>1, 1x1, OC>512) stay on WASP BK=64 2s.
     cfg_conv2d1 = auto_select_int8_schedule(16 * 64 * 50, 1, 480, 96)
     assert (cfg_conv2d1["block_M"], cfg_conv2d1["block_N"]) == (256, 256)
     assert (cfg_conv2d1["block_K"], cfg_conv2d1["num_stages"]) == (64, 2)
+    assert cfg_conv2d1["kernel_variant"] == "stem_mmac"
     cfg_rgb = auto_select_int8_schedule(16 * 64 * 64, 3, 64, 96)
     assert (cfg_rgb["block_M"], cfg_rgb["block_N"]) == (256, 128)
     assert (cfg_rgb["block_K"], cfg_rgb["num_stages"]) == (64, 2)
+    assert cfg_rgb["kernel_variant"] == "wasp"
+    assert auto_select_int8_schedule(16 * 64 * 50, 1, 480, 96, kernel_size=1)["kernel_variant"] == "wasp"
+    assert auto_select_int8_schedule(16 * 64 * 50, 1, 480, 96, dilation=2)["kernel_variant"] == "wasp"
+    assert auto_select_int8_schedule(16 * 64 * 50, 1, 640, 96)["kernel_variant"] == "wasp"
 
     # Non-aligned medium/large IC (e.g. Qwen3-Omni conv2d2 IC=480 -> OC=480) keeps BK=128 2s.
     cfg_conv2d2 = auto_select_int8_schedule(32 * 32 * 25, 480, 480, 96)
@@ -216,3 +223,16 @@ def test_conv_int8_parameter_guards():
         _int8_geometry(0, 8, 8, 64, 64, 3, 1, 1, None)
     with pytest.raises(ValueError, match="overflow"):
         _int8_geometry(1, 8, 8, 20000, 64, 3, 1, 1, None)
+
+
+def test_conv_int8_stem_mmac_parameter_guards():
+    with pytest.raises(ValueError, match="IC=1, kernel_size=3, and dilation=1"):
+        conv_int8_stem_mmac_bias_relu(1, 16, 16, 3, 64, kernel_size=3, dilation=1)
+    with pytest.raises(ValueError, match="IC=1, kernel_size=3, and dilation=1"):
+        conv_int8_stem_mmac_bias_relu(1, 16, 16, 1, 64, kernel_size=1, dilation=1)
+    with pytest.raises(ValueError, match="IC=1, kernel_size=3, and dilation=1"):
+        conv_int8_stem_mmac_bias_relu(1, 16, 16, 1, 64, kernel_size=3, dilation=2)
+    with pytest.raises(ValueError, match="waves_per_m"):
+        conv_int8_stem_mmac_bias_relu(1, 16, 16, 1, 64, waves_per_m=3)
+    with pytest.raises(ValueError, match="num_persistent_blocks"):
+        conv_int8_stem_mmac_bias_relu(1, 16, 16, 1, 64, num_persistent_blocks=0)

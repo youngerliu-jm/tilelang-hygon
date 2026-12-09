@@ -1,0 +1,826 @@
+#!/usr/bin/env python3
+"""HCU gfx946 BF16 Conv3d with a zero-copy WASP PatchEmbed fast path.
+
+Built for Qwen3-VL PatchEmbed (x: [M, 3, 2, 16, 16], w: [1152, 3, 2, 16, 16], b: [1152],
+kernel=stride=(2, 16, 16), padding=0, dilation=1, groups=1) with a general 3D convolution
+fallback for arbitrary stride/padding/dilation.
+
+Key gfx946 architecture features migrated from 8-bit conv_int8.py:
+- 4 Producer + 2x4 Consumer WASP persistent kernel with WDRA (4 + 244 + 244 VGPRs/SIMD)
+- 1208 SaipanB0 barrier compliance: _ABARRIER_SLOT_OFFSET = 1 (avoids slot 0)
+- Dual-side MLS (matrix_load_*_b16 + bypass_l1) -> 64-bank LDS -> ds_read_format -> v_mmac_bf16
+- Fused FP32 Bias + BF16 pack_store_bf16 (matrix_store_32x32_b16) + 64x128 tail store_m32
+- HyTiS two-level tail splitting (256x128 -> 128x128 / 64x128, plus LO-only for small M)
+- Dual-Die group_oc_tiles_on_die swizzle & adaptive tile layout
+- Optional Split-K in the general convolution fallback
+"""
+
+from functools import lru_cache
+from typing import Optional, Tuple, Union
+
+import torch
+import tilelang as tl
+import tilelang.hcu.language as T
+
+from perf.convolution.conv_wasp import (
+    A_FREE_PING as _BASE_A_FREE_PING,
+    A_FREE_PONG as _BASE_A_FREE_PONG,
+    A_READY_PING as _BASE_A_READY_PING,
+    A_READY_PONG as _BASE_A_READY_PONG,
+    A1_FREE_PING as _BASE_A1_FREE_PING,
+    A1_FREE_PONG as _BASE_A1_FREE_PONG,
+    A1_READY_PING as _BASE_A1_READY_PING,
+    A1_READY_PONG as _BASE_A1_READY_PONG,
+    B_FREE_PING as _BASE_B_FREE_PING,
+    B_FREE_PONG as _BASE_B_FREE_PONG,
+    B_READY_PING as _BASE_B_READY_PING,
+    B_READY_PONG as _BASE_B_READY_PONG,
+    CONSUMER_PING_EBAR_ID,
+    CONSUMER_PONG_EBAR_ID,
+    CONV_WASP_PASS_CONFIGS,
+    CONV_WASP_SOURCE,
+    EBAR_ID,
+)
+from perf.convolution.conv3d_schedule import (
+    _map_tile_id_tir,
+    _plan_hytis_tail,
+    _select_adaptive_tile_layout,
+)
+from perf.gemm.gemm_wasp import (
+    MLS_CONSUMER_MAX_NREG_3BR,
+    MLS_PRODUCER_MAX_NREG_3BR,
+)
+
+# 1208 SaipanB0 erratum: avoid abarrier slot 0 in round 0.
+# 2-stage uses slots 1..12; 4-stage uses slots 1..8 (all within hardware slots 0..15).
+_ABARRIER_SLOT_OFFSET = 1
+A_FREE_PING = _BASE_A_FREE_PING + _ABARRIER_SLOT_OFFSET
+A_FREE_PONG = _BASE_A_FREE_PONG + _ABARRIER_SLOT_OFFSET
+A_READY_PING = _BASE_A_READY_PING + _ABARRIER_SLOT_OFFSET
+A_READY_PONG = _BASE_A_READY_PONG + _ABARRIER_SLOT_OFFSET
+B_FREE_PING = _BASE_B_FREE_PING + _ABARRIER_SLOT_OFFSET
+B_FREE_PONG = _BASE_B_FREE_PONG + _ABARRIER_SLOT_OFFSET
+B_READY_PING = _BASE_B_READY_PING + _ABARRIER_SLOT_OFFSET
+B_READY_PONG = _BASE_B_READY_PONG + _ABARRIER_SLOT_OFFSET
+A1_FREE_PING = _BASE_A1_FREE_PING + _ABARRIER_SLOT_OFFSET
+A1_FREE_PONG = _BASE_A1_FREE_PONG + _ABARRIER_SLOT_OFFSET
+A1_READY_PING = _BASE_A1_READY_PING + _ABARRIER_SLOT_OFFSET
+A1_READY_PONG = _BASE_A1_READY_PONG + _ABARRIER_SLOT_OFFSET
+
+
+BF16_STORE_SOURCE = r"""
+namespace bf16_wasp {
+
+TL_DEVICE uint16_t float_to_bf16_bits(float v) {
+  // Single-instruction hardware RTN conversion for a pair; pick low 16 bits.
+  auto pk = __builtin_hcu_cvt_pk_bf16_f32(v, 0.0f, false);
+  return static_cast<uint16_t>(__builtin_bit_cast(uint32_t, pk) & 0xFFFFu);
+}
+
+TL_DEVICE uint32_t pack_two_floats_to_bf16x2(float v0, float v1) {
+  auto pk = __builtin_hcu_cvt_pk_bf16_f32(v0, v1, false);
+  return __builtin_bit_cast(uint32_t, pk);
+}
+
+TL_DEVICE float bf16_bits_to_float(uint16_t bits) {
+  uint32_t u = static_cast<uint32_t>(bits) << 16;
+  return __builtin_bit_cast(float, u);
+}
+
+// Kernel-local FP32 LTS C fragment + optional BF16 Bias -> BF16 Alt4 matrix_store_32x32_b16.
+// BlockM is one consumer's half of block_M (64 or 128). BlockN is 128 or 256.
+template <int BlockM, int BlockN, bool HasBias, bool CheckM, bool CheckN>
+TL_DEVICE void store_bf16_matrix(const float *src, const void *bias_ptr_v,
+                                 void *dst_v, int stride, int rows,
+                                 int m_base, int n_base, int wave_base) {
+  const auto *bias_ptr = static_cast<const uint16_t *>(bias_ptr_v);
+  auto *dst = static_cast<uint16_t *>(dst_v);
+  static_assert(BlockM == 64 || BlockM == 128);
+  static_assert(BlockN == 128 || BlockN == 256);
+  constexpr int WaveM = BlockM / 2, WaveN = BlockN / 2;
+  constexpr int AtomCols = WaveN / 32;
+  constexpr int Atoms = (WaveM / 32) * AtomCols;
+  constexpr int AtomsPerBatch = 2;
+  static_assert(Atoms % AtomsPerBatch == 0);
+
+  const int wave = ::tl::get_warp_id() - wave_base;
+  const int lane = ::tl::get_lane_id();
+  const int wm = wave % 2, wn = wave / 2;
+
+  // Preload this lane's needed bias values (2 consecutive cols per AtomCol).
+  // Under trans_c=1 (lit=0) Alt2 B-read, lane's N col within a 32-col atom is (lane & 15) * 2 + {0, 1}.
+  float bias_vals[AtomCols * 2];
+  if constexpr (HasBias) {
+    const int col_lane = (lane & 15) * 2;
+    ::tl::static_for<0, AtomCols, 1>{}([&](auto ca) {
+      const int n0 = n_base + wn * WaveN + ca.value * 32 + col_lane;
+      const int n1 = n0 + 1;
+      bias_vals[ca.value * 2 + 0] = (!CheckN || n0 < stride) ? bf16_bits_to_float(bias_ptr[n0]) : 0.0f;
+      bias_vals[ca.value * 2 + 1] = (!CheckN || n1 < stride) ? bf16_bits_to_float(bias_ptr[n1]) : 0.0f;
+    });
+  }
+
+  uint32_t packed_u32[8 * AtomsPerBatch];
+  ::tl::static_for<0, Atoms / AtomsPerBatch, 1>{}([&](auto batch) {
+    ::tl::static_for<0, AtomsPerBatch * 8, 1>{}([&](auto pair_j) {
+      constexpr int p0 = batch.value * AtomsPerBatch * 16 + pair_j.value * 2;
+      constexpr int p1 = p0 + 1;
+      constexpr int row_span = 16 * AtomCols;
+      constexpr int s0 = (p0 / row_span) * row_span
+                       + ((p0 % 16) / 8) * (8 * AtomCols)
+                       + ((p0 % row_span) / 16) * 8
+                       + (p0 % 2) * 4 + ((p0 % 8) / 2);
+      constexpr int s1 = (p1 / row_span) * row_span
+                       + ((p1 % 16) / 8) * (8 * AtomCols)
+                       + ((p1 % row_span) / 16) * 8
+                       + (p1 % 2) * 4 + ((p1 % 8) / 2);
+      float v0 = src[s0];
+      float v1 = src[s1];
+      if constexpr (HasBias) {
+        constexpr int c0 = ((p0 / 16) % AtomCols) * 2 + (p0 % 2);
+        constexpr int c1 = ((p1 / 16) % AtomCols) * 2 + (p1 % 2);
+        v0 += bias_vals[c0];
+        v1 += bias_vals[c1];
+      }
+      packed_u32[pair_j.value] = pack_two_floats_to_bf16x2(v0, v1);
+    });
+    ::tl::static_for<0, AtomsPerBatch, 1>{}([&](auto j) {
+      constexpr int atom = batch.value * AtomsPerBatch + j.value;
+      const int m = m_base + wm * WaveM + (atom / AtomCols) * 32;
+      const int n = n_base + wn * WaveN + (atom % AtomCols) * 32;
+      const int mf = CheckM ? conv_wasp::scalar_store_filter<32>(m + 32 - rows) : 0;
+      const int nf = CheckN ? conv_wasp::scalar_store_filter<32>(n + 32 - stride) : 0;
+      const auto resource = ::tl::mls::make_mls_resource(
+          static_cast<const void *>(dst + static_cast<int64_t>(m) * stride + n),
+          stride, nf, mf, ::tl::mls::detail::mfmt_traits<4>::value);
+      const auto data = *reinterpret_cast<const ::tl::int32x8_t *>(packed_u32 + j.value * 8);
+      __builtin_hcu_matrix_store_32x32_b16(data, resource, 0, true, true, false, false);
+    });
+    __builtin_amdgcn_sched_barrier(0);
+  });
+}
+
+// 16-row per-wave coalesced store for HyTiS 64x128 tail tiles (BlockM=32, BlockN=128).
+template <int BlockM, int BlockN, bool HasBias, bool CheckM, bool CheckN>
+TL_DEVICE void store_bf16_m32(const float *src, const void *bias_ptr_v,
+                              void *dst_v, int stride, int rows,
+                              int m_base, int n_base, int wave_base) {
+  const auto *bias_ptr = static_cast<const uint16_t *>(bias_ptr_v);
+  auto *dst = static_cast<uint16_t *>(dst_v);
+  static_assert(BlockM == 32 && BlockN == 128);
+  const int wave = ::tl::get_warp_id() - wave_base;
+  const int lane = ::tl::get_lane_id();
+  const int wm = wave % 2, wn = wave / 2;
+  const int row_base = m_base + wm * 16 + (lane >> 4);
+  const int col_base = n_base + wn * 64 + (lane & 15) * 2;
+
+  float bias_vals[4];
+  if constexpr (HasBias) {
+    ::tl::static_for<0, 2, 1>{}([&](auto ca) {
+      const int n0 = col_base + ca.value * 32;
+      const int n1 = n0 + 1;
+      bias_vals[ca.value * 2 + 0] = (!CheckN || n0 < stride) ? bf16_bits_to_float(bias_ptr[n0]) : 0.0f;
+      bias_vals[ca.value * 2 + 1] = (!CheckN || n1 < stride) ? bf16_bits_to_float(bias_ptr[n1]) : 0.0f;
+    });
+  }
+
+  ::tl::static_for<0, 2, 1>{}([&](auto col_atom) {
+    const int n = col_base + col_atom.value * 32;
+    ::tl::static_for<0, 4, 1>{}([&](auto r) {
+      const int m = row_base + r.value * 4;
+      if (!CheckM || m < rows) {
+        constexpr int s0 = col_atom.value * 8 + r.value;
+        constexpr int s1 = col_atom.value * 8 + 4 + r.value;
+        float v0 = src[s0];
+        float v1 = src[s1];
+        if constexpr (HasBias) {
+          v0 += bias_vals[col_atom.value * 2 + 0];
+          v1 += bias_vals[col_atom.value * 2 + 1];
+        }
+        uint16_t *row_ptr = dst + static_cast<int64_t>(m) * stride + n;
+        if (!CheckN || n + 2 <= stride) {
+          *reinterpret_cast<uint32_t *>(row_ptr) = pack_two_floats_to_bf16x2(v0, v1);
+        } else if (n < stride) {
+          row_ptr[0] = float_to_bf16_bits(v0);
+        }
+      }
+    });
+  });
+}
+
+// Coalesced FP32 partial-sum store for Split-K stage 1 (supports BlockM in {32, 64, 128}, BlockN in {128, 256}).
+template <int BlockM, int BlockN, bool CheckM, bool CheckN>
+TL_DEVICE void store_fp32_partial(const float *src, float *dst, int stride, int rows,
+                                  int m_base, int n_base, int wave_base) {
+  static_assert(BlockM == 32 || BlockM == 64 || BlockM == 128);
+  static_assert(BlockN == 128 || BlockN == 256);
+  constexpr int WaveM = BlockM / 2, WaveN = BlockN / 2;
+  constexpr int RowBlocks = WaveM / 16;   // 1, 2, or 4
+  constexpr int AtomCols = WaveN / 32;    // 2 or 4
+  const int wave = ::tl::get_warp_id() - wave_base;
+  const int lane = ::tl::get_lane_id();
+  const int wm = wave % 2, wn = wave / 2;
+  const int row_base = m_base + wm * WaveM + (lane >> 4);
+  const int col_base = n_base + wn * WaveN + (lane & 15) * 2;
+
+  ::tl::static_for<0, RowBlocks, 1>{}([&](auto rb) {
+    ::tl::static_for<0, AtomCols, 1>{}([&](auto ca) {
+      const int n = col_base + ca.value * 32;
+      ::tl::static_for<0, 4, 1>{}([&](auto r) {
+        const int m = row_base + rb.value * 16 + r.value * 4;
+        if (!CheckM || m < rows) {
+          constexpr int base_idx = (rb.value * AtomCols + ca.value) * 8;
+          const float v0 = src[base_idx + r.value];
+          const float v1 = src[base_idx + 4 + r.value];
+          float *row_ptr = dst + static_cast<int64_t>(m) * stride + n;
+          if (!CheckN || n + 2 <= stride) {
+            *reinterpret_cast<float2 *>(row_ptr) = make_float2(v0, v1);
+          } else if (n < stride) {
+            row_ptr[0] = v0;
+          }
+        }
+      });
+    });
+  });
+}
+
+}  // namespace bf16_wasp
+"""
+
+
+def _triple(v: Union[int, Tuple[int, int, int]]) -> Tuple[int, int, int]:
+    if isinstance(v, int):
+        return (v, v, v)
+    assert len(v) == 3, f"expected int or 3-tuple, got {v}"
+    return (int(v[0]), int(v[1]), int(v[2]))
+
+
+def is_zerocopy_patchembed(
+    D: int,
+    H: int,
+    W: int,
+    kernel_size: Tuple[int, int, int],
+    stride: Tuple[int, int, int],
+    padding: Tuple[int, int, int],
+    dilation: Tuple[int, int, int],
+) -> bool:
+    return (
+        (D, H, W) == kernel_size
+        and stride == kernel_size
+        and padding == (0, 0, 0)
+        and dilation == (1, 1, 1)
+    )
+
+
+@tl.jit(
+    out_idx=[-1],
+    pass_configs={**CONV_WASP_PASS_CONFIGS, tl.PassConfigKey.TL_DISABLE_THREAD_STORAGE_SYNC: True},
+)
+def gemm_bf16_wasp_bias(
+    M: int,
+    N: int,
+    K: int,
+    *,
+    block_M: int = 256,
+    block_N: int = 128,
+    block_K: int = 64,
+    num_stages: int = 2,
+    num_persistent_blocks: int = 48,
+    has_bias: bool = True,
+    use_hytis: bool = True,
+    group_oc_tiles_on_die: bool = False,
+    bypass_l1_a: bool = True,
+    bypass_l1_b: bool = True,
+):
+    """gfx946 4P/4C/4C WASP persistent BF16 GEMM + Fused Bias using dual-side MLS + MatrixStore."""
+    if block_M not in (64, 128, 256) or block_N not in (128, 256) or block_K not in (32, 64, 128):
+        raise ValueError(f"unsupported tile ({block_M}, {block_N}, {block_K})")
+    if num_stages not in (2, 4):
+        raise ValueError("num_stages must be 2 or 4")
+    if num_stages * (block_M + block_N) * block_K * 2 > 131072:
+        raise ValueError("BF16 WASP LDS footprint exceeds 128 KiB")
+
+    threads = 768
+    num_producer_waves = 4
+    num_consumer_waves_per_group = 4
+    num_consumer_waves = 8
+    producer_tx = 256
+    consumer0_tx = 512
+
+    dtype = "bfloat16"
+    accum_dtype = "float32"
+
+    steps = (K + block_K - 1) // block_K
+    m_blocks = tl.cdiv(M, block_M)
+    n_blocks = tl.cdiv(N, block_N)
+    total_blocks = m_blocks * n_blocks
+
+    # HyTiS tail planning (reused from conv_int8)
+    hytis = _plan_hytis_tail(
+        total_blocks, num_persistent_blocks, block_M, block_N, use_hytis, num_stages, allow_m64=True
+    )
+    lo_only = hytis is not None and hytis["lo_only"]
+    if lo_only:
+        grid_size = hytis["n2_tiles"]
+    else:
+        grid_size = min(num_persistent_blocks, total_blocks)
+    l1_limit = hytis["n1_tiles"] if hytis is not None else total_blocks
+    max_l1_iters = tl.cdiv(l1_limit, grid_size)
+
+    group_oc_tiles_on_die = (
+        group_oc_tiles_on_die
+        and n_blocks > 1
+        and grid_size >= 4
+        and grid_size % 2 == 0
+    )
+    if use_hytis and not lo_only and not group_oc_tiles_on_die:
+        tile_layout_kind, tile_group_size = _select_adaptive_tile_layout(
+            m_blocks, n_blocks, grid_size, block_M, block_N, l1_limit
+        )
+    else:
+        tile_layout_kind, tile_group_size = "row", 1
+    has_next_tile = (total_blocks > grid_size) or (hytis is not None and not hytis["lo_only"])
+
+    half_M = block_M // 2
+    check_m = M % block_M != 0
+    check_n = N % block_N != 0
+    # MLS bypass_l1 requires 16-byte alignment (8 BF16 elements) on stride K
+    eff_bps_a = bypass_l1_a and (K % 8 == 0)
+    eff_bps_b = bypass_l1_b and (K % 8 == 0)
+    mls_ann_a = {"no_implicit_async_commit_wait": T.int32(1), **({"bypass_l1": T.int32(1)} if eff_bps_a else {})}
+    mls_ann_b = {"no_implicit_async_commit_wait": T.int32(1), **({"bypass_l1": T.int32(1)} if eff_bps_b else {})}
+    mmac_annotations = {"tl.hcu_mmac_lit": 0, "trans_c": 1}
+
+    stage_mask = num_stages - 1
+    phase_shift = 1 if num_stages == 2 else 2
+    period_mask = 2 * num_stages - 1
+    stage_free, stage_ready = _ABARRIER_SLOT_OFFSET, _ABARRIER_SLOT_OFFSET + 4
+
+    l1_store_fn = (
+        f"bf16_wasp::store_bf16_m32<{half_M}, {block_N}, {int(has_bias)}, {int(check_m)}, {int(check_n)}>"
+        if half_M == 32
+        else f"bf16_wasp::store_bf16_matrix<{half_M}, {block_N}, {int(has_bias)}, {int(check_m)}, {int(check_n)}>"
+    )
+    if hytis is not None:
+        l2_half_m = hytis["l2_half_m"]
+        l2_bn = hytis["l2_block_n"]
+        l2_store_fn = (
+            f"bf16_wasp::store_bf16_m32<{l2_half_m}, {l2_bn}, {int(has_bias)}, {int(check_m)}, {int(check_n)}>"
+            if l2_half_m == 32
+            else f"bf16_wasp::store_bf16_matrix<{l2_half_m}, {l2_bn}, {int(has_bias)}, {int(check_m)}, {int(check_n)}>"
+        )
+    else:
+        l2_store_fn = None
+
+    @T.macro
+    def producer_step(A, B, A0_shared, A1_shared, B_shared, m_base, n_base, cur_half_m, step_idx, phase_base, use_4stage):
+        gstep = phase_base + step_idx
+        slot = gstep & stage_mask
+        phase = (gstep >> phase_shift) & 1
+        k_base = step_idx * block_K
+        if use_4stage:
+            T.abarrier_try_wait(stage_free + slot, phase)
+            T.abarrier_seq(stage_ready + slot)
+            T.matrix_load(A[m_base, k_base], A0_shared[slot, :, :], annotations=mls_ann_a)
+            T.matrix_load(A[m_base + cur_half_m, k_base], A1_shared[slot, :, :], annotations=mls_ann_a)
+            T.matrix_load(B[n_base, k_base], B_shared[slot, :, :], annotations=mls_ann_b)
+            T.abarrier_arrive(stage_ready + slot)
+        else:
+            # 2-stage independent A0 / B / A1 handoffs (slots 1..12)
+            T.abarrier_try_wait(A_FREE_PING + slot * 2, phase)
+            T.abarrier_seq(A_READY_PING + slot * 2)
+            T.matrix_load(A[m_base, k_base], A0_shared[slot, :, :], annotations=mls_ann_a)
+            T.abarrier_arrive(A_READY_PING + slot * 2)
+
+            T.abarrier_try_wait(B_FREE_PING + slot * 2, phase)
+            T.abarrier_seq(B_READY_PING + slot * 2)
+            T.matrix_load(B[n_base, k_base], B_shared[slot, :, :], annotations=mls_ann_b)
+            T.abarrier_arrive(B_READY_PING + slot * 2)
+
+            T.abarrier_try_wait(A1_FREE_PING + slot * 2, phase)
+            T.abarrier_seq(A1_READY_PING + slot * 2)
+            T.matrix_load(A[m_base + cur_half_m, k_base], A1_shared[slot, :, :], annotations=mls_ann_a)
+            T.abarrier_arrive(A1_READY_PING + slot * 2)
+
+    @T.macro
+    def read_slot(a_shared, b_shared, a_frag, b_frag, slot, phase, a_free, a_ready, weight_first, use_4stage):
+        if use_4stage:
+            T.abarrier_try_wait(stage_ready + slot, phase)
+            if weight_first:
+                T.ds_read_format(b_shared[slot, :, :], b_frag, alt=2)
+                T.ds_read_format(a_shared[slot, :, :], a_frag)
+            else:
+                T.ds_read_format(a_shared[slot, :, :], a_frag)
+                T.ds_read_format(b_shared[slot, :, :], b_frag, alt=2)
+            T.abarrier_arrive(stage_free + slot)
+        else:
+            if weight_first:
+                T.abarrier_try_wait(B_READY_PING + slot * 2, phase)
+                T.ds_read_format(b_shared[slot, :, :], b_frag, alt=2)
+                T.abarrier_arrive(B_FREE_PING + slot * 2)
+                T.abarrier_try_wait(a_ready + slot * 2, phase)
+                T.ds_read_format(a_shared[slot, :, :], a_frag)
+                T.abarrier_arrive(a_free + slot * 2)
+            else:
+                T.abarrier_try_wait(a_ready + slot * 2, phase)
+                T.ds_read_format(a_shared[slot, :, :], a_frag)
+                T.abarrier_arrive(a_free + slot * 2)
+                T.abarrier_try_wait(B_READY_PING + slot * 2, phase)
+                T.ds_read_format(b_shared[slot, :, :], b_frag, alt=2)
+                T.abarrier_arrive(B_FREE_PING + slot * 2)
+
+    @T.macro
+    def consume_pair(
+        a_shared, b_shared, a_frag, b_frag, accum, a_free, a_ready, weight_first,
+        ping_slot, ping_phase, pong_slot, pong_phase, clear, use_4stage,
+    ):
+        read_slot(a_shared, b_shared, a_frag, b_frag, ping_slot, ping_phase, a_free, a_ready, weight_first, use_4stage)
+        if weight_first:
+            T.ebarrier_sync_cnt(CONSUMER_PING_EBAR_ID, num_consumer_waves)
+            T.sched_barrier(0)
+        else:
+            T.ebarrier_arrive(CONSUMER_PING_EBAR_ID, num_consumer_waves)
+            T.call_extern("tl::set_prio<1>", dtype="void")
+        T.gemm(a_frag, b_frag, accum, clear_accum=clear, transpose_B=True, k_pack=1, annotations=mmac_annotations)
+        if weight_first:
+            T.sched_barrier(0)
+            T.ebarrier_arrive(CONSUMER_PONG_EBAR_ID, num_consumer_waves)
+            T.sched_barrier(0)
+        else:
+            T.call_extern("tl::set_prio<0>", dtype="void")
+        read_slot(a_shared, b_shared, a_frag, b_frag, pong_slot, pong_phase, a_free, a_ready, weight_first, use_4stage)
+        if weight_first:
+            T.call_extern("tl::set_prio<2>", dtype="void")
+        else:
+            T.ebarrier_sync_cnt(CONSUMER_PONG_EBAR_ID, num_consumer_waves)
+            T.call_extern("tl::set_prio<3>", dtype="void")
+        T.gemm(a_frag, b_frag, accum, transpose_B=True, k_pack=1, annotations=mmac_annotations)
+        T.call_extern("tl::set_prio<0>", dtype="void")
+
+    @T.macro
+    def consumer_group_tile(
+        A_half_shared, B_shared, A_frag, B_frag, C_loc,
+        Bias, C_out, m_base, n_base, cur_half_m, k_base_step,
+        is_c1, use_4stage, store_fn_name,
+    ):
+        a_off = cur_half_m if is_c1 else 0
+        wave_base = 8 if is_c1 else 4
+        m_store = m_base + a_off
+        a_free = A1_FREE_PING if is_c1 else A_FREE_PING
+        a_ready = A1_READY_PING if is_c1 else A_READY_PING
+
+        if steps >= 2:
+            s0 = k_base_step
+            s1 = k_base_step + 1
+            consume_pair(
+                A_half_shared, B_shared, A_frag, B_frag, C_loc, a_free, a_ready, is_c1,
+                s0 & stage_mask, (s0 >> phase_shift) & 1,
+                s1 & stage_mask, (s1 >> phase_shift) & 1,
+                True, use_4stage,
+            )
+        if steps >= 4:
+            for pair in T.Serial(1, steps // 2, annotations={"tl.hcu_loop_unroll_disable": True}):
+                s0 = k_base_step + pair * 2
+                s1 = s0 + 1
+                consume_pair(
+                    A_half_shared, B_shared, A_frag, B_frag, C_loc, a_free, a_ready, is_c1,
+                    s0 & stage_mask, (s0 >> phase_shift) & 1,
+                    s1 & stage_mask, (s1 >> phase_shift) & 1,
+                    False, use_4stage,
+                )
+        if steps % 2:
+            s_last = k_base_step + steps - 1
+            read_slot(
+                A_half_shared, B_shared, A_frag, B_frag,
+                s_last & stage_mask, (s_last >> phase_shift) & 1,
+                a_free, a_ready, is_c1, use_4stage,
+            )
+            if is_c1 or has_next_tile:
+                T.ebarrier_sync_cnt(CONSUMER_PING_EBAR_ID, num_consumer_waves)
+            else:
+                T.ebarrier_arrive(CONSUMER_PING_EBAR_ID, num_consumer_waves)
+            T.gemm(A_frag, B_frag, C_loc, clear_accum=(steps == 1), transpose_B=True, k_pack=1, annotations=mmac_annotations)
+        T.sched_barrier(0)
+
+        T.call_extern(
+            store_fn_name,
+            C_loc.access_ptr("r"),
+            Bias.access_ptr("r"),
+            C_out.access_ptr("w"),
+            N,
+            M,
+            m_store,
+            n_base,
+            wave_base,
+            dtype="void",
+        )
+
+    use_4stage = num_stages == 4
+
+    @T.prim_func
+    def _gemm_bf16_wasp(
+        A: T.Tensor((M, K), dtype),
+        B: T.Tensor((N, K), dtype),
+        Bias: T.Tensor((N,), dtype),
+        C: T.Tensor((M, N), dtype),
+    ):
+        with T.Kernel(grid_size, threads=threads) as raw_block_id:
+            tx = T.get_thread_binding()
+            # Dual-die sbx2 bijection: raw_block_id parity selects Die 0 / Die 1.
+            # Mapping Die 0 -> [0, grid_size/2) and Die 1 -> [grid_size/2, grid_size)
+            # keeps contiguous OC tiles together within each half of the logical grid.
+            block_id = (
+                (raw_block_id & 1) * (grid_size // 2) + (raw_block_id >> 1)
+                if group_oc_tiles_on_die
+                else raw_block_id
+            )
+
+            if lo_only:
+                if group_oc_tiles_on_die:
+                    l2_n_tiles = n_blocks * hytis["sub_n"]
+                    lo_m_base = (block_id // l2_n_tiles) * hytis["l2_block_m"]
+                    lo_n_base = (block_id % l2_n_tiles) * hytis["l2_block_n"]
+                else:
+                    parent_tid = block_id // hytis["factor"]
+                    sub_id = block_id % hytis["factor"]
+                    lo_m_base = (parent_tid // n_blocks) * block_M + (sub_id // hytis["sub_n"]) * hytis["l2_block_m"]
+                    lo_n_base = (parent_tid % n_blocks) * block_N + (sub_id % hytis["sub_n"]) * hytis["l2_block_n"]
+
+            alloc_half_m = hytis["l2_half_m"] if (hytis is not None and hytis["lo_only"]) else half_M
+            alloc_block_n = hytis["l2_block_n"] if (hytis is not None and hytis["lo_only"]) else block_N
+            a0_shared = T.alloc_shared((num_stages, alloc_half_m, block_K), dtype)
+            a1_shared = T.alloc_shared((num_stages, alloc_half_m, block_K), dtype)
+            b_shared = T.alloc_shared((num_stages, alloc_block_n, block_K), dtype)
+            if hytis is not None and not hytis["lo_only"]:
+                a0_l2_shared = T.view(a0_shared, (num_stages * (half_M // hytis["l2_half_m"]), hytis["l2_half_m"], block_K))
+                a1_l2_shared = T.view(a1_shared, (num_stages * (half_M // hytis["l2_half_m"]), hytis["l2_half_m"], block_K))
+                b_l2_shared = T.view(b_shared, (num_stages * (block_N // hytis["l2_block_n"]), hytis["l2_block_n"], block_K))
+
+            # L1 consumer fragments (single A/B per consumer group, matching conv_int8)
+            A_c0 = T.alloc_fragment((half_M, block_K), dtype)
+            B_c0 = T.alloc_fragment((block_N, block_K), dtype)
+            C_loc0 = T.alloc_fragment((half_M, block_N), accum_dtype)
+
+            A_c1 = T.alloc_fragment((half_M, block_K), dtype)
+            B_c1 = T.alloc_fragment((block_N, block_K), dtype)
+            C_loc1 = T.alloc_fragment((half_M, block_N), accum_dtype)
+
+            # L2 HyTiS fragments (allocated only when HyTiS tail is active)
+            if hytis is not None:
+                l2_hm = hytis["l2_half_m"]
+                l2_bn = hytis["l2_block_n"]
+                A_l2_c0 = T.alloc_fragment((l2_hm, block_K), dtype)
+                B_l2_c0 = T.alloc_fragment((l2_bn, block_K), dtype)
+                C_l2_0 = T.alloc_fragment((l2_hm, l2_bn), accum_dtype)
+
+                A_l2_c1 = T.alloc_fragment((l2_hm, block_K), dtype)
+                B_l2_c1 = T.alloc_fragment((l2_bn, block_K), dtype)
+                C_l2_1 = T.alloc_fragment((l2_hm, l2_bn), accum_dtype)
+
+            # Initialize ABarriers (shifted by +1 per 1208 erratum)
+            if use_4stage:
+                T.abarrier_init(stage_free + 0, num_consumer_waves)
+                T.abarrier_init(stage_free + 1, num_consumer_waves)
+                T.abarrier_init(stage_free + 2, num_consumer_waves)
+                T.abarrier_init(stage_free + 3, num_consumer_waves)
+                T.abarrier_init(stage_ready + 0, num_producer_waves)
+                T.abarrier_init(stage_ready + 1, num_producer_waves)
+                T.abarrier_init(stage_ready + 2, num_producer_waves)
+                T.abarrier_init(stage_ready + 3, num_producer_waves)
+            else:
+                T.abarrier_init(A_FREE_PING, num_consumer_waves_per_group)
+                T.abarrier_init(A_READY_PING, num_producer_waves)
+                T.abarrier_init(A_FREE_PONG, num_consumer_waves_per_group)
+                T.abarrier_init(A_READY_PONG, num_producer_waves)
+                T.abarrier_init(A1_FREE_PING, num_consumer_waves_per_group)
+                T.abarrier_init(A1_READY_PING, num_producer_waves)
+                T.abarrier_init(A1_FREE_PONG, num_consumer_waves_per_group)
+                T.abarrier_init(A1_READY_PONG, num_producer_waves)
+                T.abarrier_init(B_FREE_PING, num_consumer_waves)
+                T.abarrier_init(B_READY_PING, num_producer_waves)
+                T.abarrier_init(B_FREE_PONG, num_consumer_waves)
+                T.abarrier_init(B_READY_PONG, num_producer_waves)
+            with T.attr(0, "pragma_import_c", CONV_WASP_SOURCE + BF16_STORE_SOURCE):
+                T.ebarrier_sync_cnt(EBAR_ID, num_producer_waves + num_consumer_waves)
+
+            if tx < producer_tx:
+                T.set_max_nreg(MLS_PRODUCER_MAX_NREG_3BR, 0)
+                if lo_only:
+                    for step_idx in T.Serial(steps, annotations={"tl.hcu_loop_unroll_disable": True}):
+                        producer_step(A, B, a0_shared, a1_shared, b_shared, lo_m_base, lo_n_base, l2_hm, step_idx, 0, use_4stage)
+                else:
+                    for block_iter in T.Serial(max_l1_iters):
+                        raw_tid = block_iter * grid_size + block_id
+                        if T.cast(raw_tid, "uint32") < l1_limit:
+                            by, bx = _map_tile_id_tir(raw_tid, m_blocks, n_blocks, tile_layout_kind, tile_group_size)
+                            m_base = by * block_M
+                            n_base = bx * block_N
+                            pbase = (block_iter * steps) & period_mask
+                            for step_idx in T.Serial(steps, annotations={"tl.hcu_loop_unroll_disable": True}):
+                                producer_step(A, B, a0_shared, a1_shared, b_shared, m_base, n_base, half_M, step_idx, pbase, use_4stage)
+                    if hytis is not None and not hytis["lo_only"]:
+                        if block_id < hytis["n2_tiles"]:
+                            l2_bm, l2_bn, l2_hm = hytis["l2_block_m"], hytis["l2_block_n"], hytis["l2_half_m"]
+                            parent_tid = hytis["n1_tiles"] + block_id // hytis["factor"]
+                            sub_id = block_id % hytis["factor"]
+                            p_by, p_bx = _map_tile_id_tir(parent_tid, m_blocks, n_blocks, tile_layout_kind, tile_group_size)
+                            m_base = p_by * block_M + (sub_id // hytis["sub_n"]) * l2_bm
+                            n_base = p_bx * block_N + (sub_id % hytis["sub_n"]) * l2_bn
+                            pbase = (max_l1_iters * steps) & period_mask
+                            for step_idx in T.Serial(steps, annotations={"tl.hcu_loop_unroll_disable": True}):
+                                producer_step(A, B, a0_l2_shared, a1_l2_shared, b_l2_shared, m_base, n_base, l2_hm, step_idx, pbase, use_4stage)
+
+            elif tx < consumer0_tx:
+                T.set_max_nreg(MLS_CONSUMER_MAX_NREG_3BR, 0)
+                if use_4stage:
+                    T.abarrier_arrive(stage_free + 0)
+                    T.abarrier_arrive(stage_free + 1)
+                    T.abarrier_arrive(stage_free + 2)
+                    T.abarrier_arrive(stage_free + 3)
+                else:
+                    T.abarrier_arrive(A_FREE_PING)
+                    T.abarrier_arrive(A_FREE_PONG)
+                    T.abarrier_arrive(B_FREE_PING)
+                    T.abarrier_arrive(B_FREE_PONG)
+
+                if lo_only:
+                    consumer_group_tile(
+                        a0_shared, b_shared, A_l2_c0, B_l2_c0, C_l2_0,
+                        Bias, C, lo_m_base, lo_n_base, l2_hm, 0, False, use_4stage, l2_store_fn,
+                    )
+                else:
+                    for block_iter in T.Serial(max_l1_iters):
+                        raw_tid = block_iter * grid_size + block_id
+                        if T.cast(raw_tid, "uint32") < l1_limit:
+                            by, bx = _map_tile_id_tir(raw_tid, m_blocks, n_blocks, tile_layout_kind, tile_group_size)
+                            m_base = by * block_M
+                            n_base = bx * block_N
+                            pbase = (block_iter * steps) & period_mask
+                            consumer_group_tile(
+                                a0_shared, b_shared, A_c0, B_c0, C_loc0,
+                                Bias, C, m_base, n_base, half_M, pbase, False, use_4stage, l1_store_fn,
+                            )
+                    if hytis is not None and not hytis["lo_only"]:
+                        if block_id < hytis["n2_tiles"]:
+                            l2_bm, l2_bn, l2_hm = hytis["l2_block_m"], hytis["l2_block_n"], hytis["l2_half_m"]
+                            parent_tid = hytis["n1_tiles"] + block_id // hytis["factor"]
+                            sub_id = block_id % hytis["factor"]
+                            p_by, p_bx = _map_tile_id_tir(parent_tid, m_blocks, n_blocks, tile_layout_kind, tile_group_size)
+                            m_base = p_by * block_M + (sub_id // hytis["sub_n"]) * l2_bm
+                            n_base = p_bx * block_N + (sub_id % hytis["sub_n"]) * l2_bn
+                            pbase = (max_l1_iters * steps) & period_mask
+                            consumer_group_tile(
+                                a0_l2_shared, b_l2_shared, A_l2_c0, B_l2_c0, C_l2_0,
+                                Bias, C, m_base, n_base, l2_hm, pbase, False, use_4stage, l2_store_fn,
+                            )
+
+            else:
+                T.set_max_nreg(MLS_CONSUMER_MAX_NREG_3BR, 0)
+                if use_4stage:
+                    T.abarrier_arrive(stage_free + 0)
+                    T.abarrier_arrive(stage_free + 1)
+                    T.abarrier_arrive(stage_free + 2)
+                    T.abarrier_arrive(stage_free + 3)
+                else:
+                    T.abarrier_arrive(A1_FREE_PING)
+                    T.abarrier_arrive(A1_FREE_PONG)
+                    T.abarrier_arrive(B_FREE_PING)
+                    T.abarrier_arrive(B_FREE_PONG)
+
+                if lo_only:
+                    consumer_group_tile(
+                        a1_shared, b_shared, A_l2_c1, B_l2_c1, C_l2_1,
+                        Bias, C, lo_m_base, lo_n_base, l2_hm, 0, True, use_4stage, l2_store_fn,
+                    )
+                else:
+                    for block_iter in T.Serial(max_l1_iters):
+                        raw_tid = block_iter * grid_size + block_id
+                        if T.cast(raw_tid, "uint32") < l1_limit:
+                            by, bx = _map_tile_id_tir(raw_tid, m_blocks, n_blocks, tile_layout_kind, tile_group_size)
+                            m_base = by * block_M
+                            n_base = bx * block_N
+                            pbase = (block_iter * steps) & period_mask
+                            consumer_group_tile(
+                                a1_shared, b_shared, A_c1, B_c1, C_loc1,
+                                Bias, C, m_base, n_base, half_M, pbase, True, use_4stage, l1_store_fn,
+                            )
+                    if hytis is not None and not hytis["lo_only"]:
+                        if block_id < hytis["n2_tiles"]:
+                            l2_bm, l2_bn, l2_hm = hytis["l2_block_m"], hytis["l2_block_n"], hytis["l2_half_m"]
+                            parent_tid = hytis["n1_tiles"] + block_id // hytis["factor"]
+                            sub_id = block_id % hytis["factor"]
+                            p_by, p_bx = _map_tile_id_tir(parent_tid, m_blocks, n_blocks, tile_layout_kind, tile_group_size)
+                            m_base = p_by * block_M + (sub_id // hytis["sub_n"]) * l2_bm
+                            n_base = p_bx * block_N + (sub_id % hytis["sub_n"]) * l2_bn
+                            pbase = (max_l1_iters * steps) & period_mask
+                            consumer_group_tile(
+                                a1_l2_shared, b_l2_shared, A_l2_c1, B_l2_c1, C_l2_1,
+                                Bias, C, m_base, n_base, l2_hm, pbase, True, use_4stage, l2_store_fn,
+                            )
+
+    return _gemm_bf16_wasp
+
+
+def auto_select_gfx946_schedule(M: int, N: int, K: int, num_cus: int) -> dict:
+    """Select tile/stage/HyTiS/die-swizzle schedule for BF16 PatchEmbed on gfx946.
+
+    Adheres strictly to the 8-bit WASP architecture: uses HyTiS tail (L1 BM=256, BN=128
+    with L2 tail subdivision to 128x128 or 64x128) rather than Split-K.
+    """
+    block_N = 128
+    block_K = 64
+    num_stages = 2
+    use_hytis = True
+    block_M = 256
+
+    if num_cus == 48 and M == 784:
+        # On single-die sb (48 CUs), M=784 with BM=256 has 36 tiles (rem=36), which cannot
+        # subdivide into <= 48 CUs. Direct BM=128 gives 63 tiles across 48 CUs.
+        # However, as measured on PMD sb, BM=256 (36 CUs utilized) achieves 29.61 us (93.7 TFLOP/s)
+        # while BM=128 takes 44.76 us (2s) / 35.22 us (4s) due to smaller tile M efficiency.
+        # So BM=256 remains superior even for M=784 on sb.
+        block_M = 256
+
+    # Dual-die swizzle: enable on sbx2 (num_cus=96)
+    m_blocks = (M + block_M - 1) // block_M
+    n_blocks = (N + block_N - 1) // block_N
+    die_swizzle = (num_cus >= 96 and (m_blocks * n_blocks) >= num_cus)
+    if num_cus == 96 and (N, K) == (1152, 1536) and M in (784, 12544):
+        die_swizzle = True
+
+    return dict(
+        block_M=block_M,
+        block_N=block_N,
+        block_K=block_K,
+        num_stages=num_stages,
+        use_hytis=use_hytis,
+        group_oc_tiles_on_die=die_swizzle,
+    )
+
+
+@lru_cache(maxsize=64)
+def _cached_wasp_kernel(M, N, K, **opts):
+    return gemm_bf16_wasp_bias(M, N, K, **opts)
+
+
+def conv3d_bf16_gfx946(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    stride: Union[int, Tuple[int, int, int]] = 1,
+    padding: Union[int, Tuple[int, int, int]] = 0,
+    dilation: Union[int, Tuple[int, int, int]] = 1,
+    num_persistent_blocks: Optional[int] = None,
+    auto_schedule: bool = True,
+    **kernel_opts,
+) -> torch.Tensor:
+    """Unified gfx946 BF16 Conv3d entry: zero-copy WASP MLS fast path for PatchEmbed."""
+    assert x.ndim == 5 and weight.ndim == 5
+    assert x.dtype == torch.bfloat16 and weight.dtype == torch.bfloat16
+    assert x.is_contiguous() and weight.is_contiguous()
+    N_b, IC, D, H, W = x.shape
+    OC, W_IC, KD, KH, KW = weight.shape
+    assert IC == W_IC
+    st = _triple(stride)
+    pad = _triple(padding)
+    dil = _triple(dilation)
+
+    if is_zerocopy_patchembed(D, H, W, (KD, KH, KW), st, pad, dil):
+        M = N_b
+        K = IC * KD * KH * KW
+        if num_persistent_blocks is None:
+            num_persistent_blocks = torch.cuda.get_device_properties(x.device).multi_processor_count
+        opts = auto_select_gfx946_schedule(M, OC, K, num_persistent_blocks) if auto_schedule else {}
+        opts.update(kernel_opts)
+        opts["num_persistent_blocks"] = num_persistent_blocks
+        opts["has_bias"] = bias is not None
+        kernel = _cached_wasp_kernel(M, OC, K, **opts)
+        dummy_bias = bias if bias is not None else torch.empty(OC, device=x.device, dtype=torch.bfloat16)
+        out = kernel(x.view(M, K), weight.view(OC, K), dummy_bias)
+        return out.view(M, OC, 1, 1, 1)
+
+    # Path B: general BF16 Conv3d fallback (arbitrary kernel_size / stride / padding / dilation)
+    from perf.convolution.conv3d_tl_v3 import get_conv3d_v3_runner
+
+    runner = get_conv3d_v3_runner(
+        N=N_b,
+        IC=IC,
+        D=D,
+        H=H,
+        W=W,
+        OC=OC,
+        kernel_size=(KD, KH, KW),
+        stride=st,
+        padding=pad,
+        dilation=dil,
+        has_bias=(bias is not None),
+        block_M=kernel_opts.get("block_M", 64),
+        block_N=kernel_opts.get("block_N", 64),
+        block_K=kernel_opts.get("block_K", 32),
+        threads=kernel_opts.get("threads", 256),
+        split_k=kernel_opts.get("split_k", 1),
+        k_pack=kernel_opts.get("k_pack", 1),
+        swizzle_panel=kernel_opts.get("swizzle_panel", 0),
+        double_lds=kernel_opts.get("double_lds", False),
+    )
+    return runner(x, weight, bias)

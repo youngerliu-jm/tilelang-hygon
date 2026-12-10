@@ -28,7 +28,7 @@ def test_sbx2_patch_embed_schedule(rows, expected_tail):
     schedule = conv3d.auto_select_gfx946_schedule(rows, 1152, 1536, 96)
     assert schedule == dict(
         block_M=256, block_N=128, block_K=64, num_stages=2,
-        use_hytis=True, group_oc_tiles_on_die=True,
+        use_hytis=True, group_oc_tiles_on_die=True, use_s_barrier=True,
     )
     tiles = ((rows + schedule["block_M"] - 1) // schedule["block_M"]) * 9
     tail = _plan_hytis_tail(tiles, 96, 256, 128, True, 2)
@@ -36,6 +36,11 @@ def test_sbx2_patch_embed_schedule(rows, expected_tail):
         assert tail is None
     else:
         assert tail["lo_only"] and tail["n2_tiles"] == expected_tail
+
+
+@pytest.mark.parametrize("rows,channels,reduction,cus", [(3136, 1152, 1536, 96), (784, 1152, 1536, 48), (784, 128, 1536, 96)])
+def test_patch_embed_keeps_ebarrier_for_other_schedules(rows, channels, reduction, cus):
+    assert not conv3d.auto_select_gfx946_schedule(rows, channels, reduction, cus)["use_s_barrier"]
 
 
 @pytest.mark.parametrize("has_bias", [False, True])
@@ -74,6 +79,10 @@ def test_patch_embed_uses_input_views(monkeypatch, has_bias):
     ids=["patch-embed", "padding", "stride-dilation"],
 )
 def test_conv3d_bf16_gfx946(rows, shape, filters, stride, padding, dilation, has_bias, options):
+    _assert_conv3d_gfx946(rows, shape, filters, stride, padding, dilation, has_bias, options)
+
+
+def _assert_conv3d_gfx946(rows, shape, filters, stride, padding, dilation, has_bias, options):
     if not torch.cuda.is_available():
         pytest.skip("requires gfx946 hardware or PMD")
     props = torch.cuda.get_device_properties(torch.cuda.current_device())
@@ -92,3 +101,24 @@ def test_conv3d_bf16_gfx946(rows, shape, filters, stride, padding, dilation, has
     assert actual.dtype == torch.bfloat16
     assert actual.shape == reference.shape
     torch.testing.assert_close(actual.float(), reference, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize(
+    "rows,patch,options",
+    [
+        pytest.param(81, (2, 2, 4), dict(block_M=64, num_persistent_blocks=1), id="single-step"),
+        pytest.param(257, (2, 4, 4), dict(block_M=128, num_persistent_blocks=2), id="single-pair"),
+        pytest.param(257, (2, 4, 8), dict(block_M=128, num_persistent_blocks=2), id="odd-steps"),
+        pytest.param(257, (2, 4, 6), dict(block_M=128, num_persistent_blocks=2), id="partial-k"),
+        pytest.param(257, PATCH, dict(block_M=256, num_persistent_blocks=8), id="hytis-lo-only"),
+        pytest.param(257, (2, 8, 8), dict(block_M=256, num_persistent_blocks=1), id="persistent-even"),
+        pytest.param(1025, (2, 4, 8), dict(block_M=256, num_persistent_blocks=4, use_hytis=False), id="unequal-rounds"),
+        pytest.param(1025, (2, 4, 8), dict(block_M=256, num_persistent_blocks=4), id="hytis-tail-64"),
+        pytest.param(1409, (2, 4, 8), dict(block_M=256, num_persistent_blocks=4), id="hytis-tail-128"),
+    ],
+)
+def test_patch_embed_cta_barrier(rows, patch, options):
+    _assert_conv3d_gfx946(
+        rows, patch, (128, 3, *patch), patch, 0, 1, True,
+        dict(auto_schedule=False, use_s_barrier=True, **options),
+    )

@@ -51,7 +51,7 @@ def summarize(parser, run_dir, dispatch, rows):
     )
 
 
-def run_shapes(shapes, variant):
+def run_shapes(shapes, variant, use_s_barrier):
     import torch
     import torch.nn.functional as F
 
@@ -64,6 +64,8 @@ def run_shapes(shapes, variant):
 
     torch.manual_seed(42)
     schedule = {} if variant == "auto" else dict(block_N=128, block_K=64, num_stages=2, **VARIANTS[variant])
+    if use_s_barrier is not None:
+        schedule["use_s_barrier"] = use_s_barrier
 
     for rows in shapes:
         x_cpu = (torch.randn(rows, 3, 2, 16, 16, dtype=torch.float32) * 0.25).to(torch.bfloat16)
@@ -110,6 +112,10 @@ def main():
         "--variant", choices=("auto", *VARIANTS), default="auto",
         help="manual schedules a, b, and b-noswizzle are for M=12544",
     )
+    parser.add_argument(
+        "--s-barrier", action=argparse.BooleanOptionalAction,
+        help="override the barrier schedule on the BF16 PatchEmbed fast path",
+    )
     parser.add_argument("--stats-dir", help="read the run directory containing m5out instead of launching")
     parser.add_argument("--dispatch", type=int, help="main kernel dispatch ID for --stats-dir")
     args = parser.parse_args()
@@ -126,7 +132,7 @@ def main():
     else:
         if args.dispatch is not None:
             parser.error("--dispatch requires --stats-dir")
-        run_shapes(SHAPES if rows is None else (rows,), args.variant)
+        run_shapes(SHAPES if rows is None else (rows,), args.variant, args.s_barrier)
 
 
 if __name__ == "__main__":

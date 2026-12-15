@@ -38,9 +38,25 @@ def test_sbx2_patch_embed_schedule(rows, expected_tail):
         assert tail["lo_only"] and tail["n2_tiles"] == expected_tail
 
 
-@pytest.mark.parametrize("rows,channels,reduction,cus", [(3136, 1152, 1536, 96), (784, 1152, 1536, 48), (784, 128, 1536, 96)])
-def test_patch_embed_keeps_ebarrier_for_other_schedules(rows, channels, reduction, cus):
-    assert not conv3d.auto_select_gfx946_schedule(rows, channels, reduction, cus)["use_s_barrier"]
+@pytest.mark.parametrize("rows", [256, 784, 3136, 4096, 12544])
+@pytest.mark.parametrize("cus", [48, 96])
+def test_patch_embed_schedule(rows, cus):
+    schedule = conv3d.auto_select_gfx946_schedule(rows, 1152, 1536, cus)
+    assert schedule["use_s_barrier"] and schedule["num_stages"] == 2
+    assert schedule["use_hytis"]
+    assert schedule["group_oc_tiles_on_die"] == (cus == 96 and rows != 256)
+
+
+@pytest.mark.parametrize("options", [
+    dict(stride=0), dict(padding=-1), dict(dilation=(1, 0, 1)), dict(stride=(1, 2)),
+    dict(num_persistent_blocks=0), dict(split_k=2), dict(stride=PATCH, split_k=2),
+    dict(bias=torch.empty(7, dtype=torch.bfloat16)), dict(bias=torch.empty(16, dtype=torch.bfloat16)[::2]),
+    dict(bias=torch.empty(8, dtype=torch.bfloat16, device="meta")),
+])
+def test_invalid_conv3d_inputs(options):
+    with pytest.raises(ValueError):
+        conv3d.conv3d_bf16_gfx946(torch.empty(1, 3, *PATCH, dtype=torch.bfloat16),
+                                  torch.empty(8, 3, *PATCH, dtype=torch.bfloat16), **options)
 
 
 @pytest.mark.parametrize("has_bias", [False, True])

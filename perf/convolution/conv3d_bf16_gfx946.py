@@ -6,13 +6,12 @@ kernel=stride=(2, 16, 16), padding=0, dilation=1, groups=1) with a general 3D co
 fallback for arbitrary stride/padding/dilation.
 
 Key gfx946 architecture features migrated from 8-bit conv_int8.py:
-- 4 Producer + 2x4 Consumer WASP persistent kernel with WDRA (4 + 244 + 244 VGPRs/SIMD)
+- 4 Producer + 2x4 Consumer WASP persistent kernel with WDRA (16 + 244 + 244 VGPRs/SIMD)
 - 1208 SaipanB0 barrier compliance: _ABARRIER_SLOT_OFFSET = 1 (avoids slot 0)
 - Dual-side MLS (matrix_load_*_b16 + bypass_l1) -> 64-bank LDS -> ds_read_format -> v_mmac_bf16
 - Fused FP32 Bias + BF16 pack_store_bf16 (matrix_store_32x32_b16) + 64x128 tail store_m32
 - HyTiS two-level tail splitting (256x128 -> 128x128 / 64x128, plus LO-only for small M)
 - Dual-Die group_oc_tiles_on_die swizzle & adaptive tile layout
-- Optional Split-K in the general convolution fallback
 """
 
 from functools import lru_cache
@@ -35,11 +34,8 @@ from perf.convolution.conv_wasp import (
     B_FREE_PONG as _BASE_B_FREE_PONG,
     B_READY_PING as _BASE_B_READY_PING,
     B_READY_PONG as _BASE_B_READY_PONG,
-    CONSUMER_PING_EBAR_ID,
-    CONSUMER_PONG_EBAR_ID,
     CONV_WASP_PASS_CONFIGS,
     CONV_WASP_SOURCE,
-    EBAR_ID,
 )
 from perf.convolution.conv3d_schedule import (
     _map_tile_id_tir,
@@ -48,11 +44,9 @@ from perf.convolution.conv3d_schedule import (
 )
 from perf.gemm.gemm_wasp import (
     MLS_CONSUMER_MAX_NREG_3BR,
-    MLS_PRODUCER_MAX_NREG_3BR,
 )
 
 # 1208 SaipanB0 erratum: avoid abarrier slot 0 in round 0.
-# 2-stage uses slots 1..12; 4-stage uses slots 1..8 (all within hardware slots 0..15).
 _ABARRIER_SLOT_OFFSET = 1
 A_FREE_PING = _BASE_A_FREE_PING + _ABARRIER_SLOT_OFFSET
 A_FREE_PONG = _BASE_A_FREE_PONG + _ABARRIER_SLOT_OFFSET
@@ -208,51 +202,16 @@ TL_DEVICE void store_bf16_m32(const float *src, const void *bias_ptr_v,
   });
 }
 
-// Coalesced FP32 partial-sum store for Split-K stage 1 (supports BlockM in {32, 64, 128}, BlockN in {128, 256}).
-template <int BlockM, int BlockN, bool CheckM, bool CheckN>
-TL_DEVICE void store_fp32_partial(const float *src, float *dst, int stride, int rows,
-                                  int m_base, int n_base, int wave_base) {
-  static_assert(BlockM == 32 || BlockM == 64 || BlockM == 128);
-  static_assert(BlockN == 128 || BlockN == 256);
-  constexpr int WaveM = BlockM / 2, WaveN = BlockN / 2;
-  constexpr int RowBlocks = WaveM / 16;   // 1, 2, or 4
-  constexpr int AtomCols = WaveN / 32;    // 2 or 4
-  const int wave = ::tl::get_warp_id() - wave_base;
-  const int lane = ::tl::get_lane_id();
-  const int wm = wave % 2, wn = wave / 2;
-  const int row_base = m_base + wm * WaveM + (lane >> 4);
-  const int col_base = n_base + wn * WaveN + (lane & 15) * 2;
-
-  ::tl::static_for<0, RowBlocks, 1>{}([&](auto rb) {
-    ::tl::static_for<0, AtomCols, 1>{}([&](auto ca) {
-      const int n = col_base + ca.value * 32;
-      ::tl::static_for<0, 4, 1>{}([&](auto r) {
-        const int m = row_base + rb.value * 16 + r.value * 4;
-        if (!CheckM || m < rows) {
-          constexpr int base_idx = (rb.value * AtomCols + ca.value) * 8;
-          const float v0 = src[base_idx + r.value];
-          const float v1 = src[base_idx + 4 + r.value];
-          float *row_ptr = dst + static_cast<int64_t>(m) * stride + n;
-          if (!CheckN || n + 2 <= stride) {
-            *reinterpret_cast<float2 *>(row_ptr) = make_float2(v0, v1);
-          } else if (n < stride) {
-            row_ptr[0] = v0;
-          }
-        }
-      });
-    });
-  });
-}
-
 }  // namespace bf16_wasp
 """
 
 
 def _triple(v: Union[int, Tuple[int, int, int]]) -> Tuple[int, int, int]:
-    if isinstance(v, int):
+    if type(v) is int:
         return (v, v, v)
-    assert len(v) == 3, f"expected int or 3-tuple, got {v}"
-    return (int(v[0]), int(v[1]), int(v[2]))
+    if not isinstance(v, (list, tuple)) or len(v) != 3 or any(type(part) is not int for part in v):
+        raise ValueError(f"expected int or three integers, got {v}")
+    return tuple(v)
 
 
 def is_zerocopy_patchembed(
@@ -291,9 +250,9 @@ def gemm_bf16_wasp_bias(
     group_oc_tiles_on_die: bool = False,
     bypass_l1_a: bool = True,
     bypass_l1_b: bool = True,
-    use_s_barrier: bool = False,
+    use_s_barrier: bool = True,
 ):
-    """Compile a BF16 MLS GEMM with fused bias and optional CTA-barrier ping/pong.
+    """Compile a BF16 MLS GEMM with fused bias and CTA-barrier ping/pong.
 
     The gfx946 backend lowers T.sync_warp() to the CTA-wide S_BARRIER.
     On each pair after the first, the producer joins after issuing pong,
@@ -303,10 +262,10 @@ def gemm_bf16_wasp_bias(
     """
     if block_M not in (64, 128, 256) or block_N not in (128, 256) or block_K not in (32, 64, 128):
         raise ValueError(f"unsupported tile ({block_M}, {block_N}, {block_K})")
-    if num_stages not in (2, 4):
-        raise ValueError("num_stages must be 2 or 4")
-    if use_s_barrier and num_stages != 2:
-        raise ValueError("use_s_barrier requires num_stages=2")
+    if not use_s_barrier or num_stages != 2:
+        raise ValueError("BF16 WASP requires use_s_barrier=True and num_stages=2")
+    if num_persistent_blocks <= 0:
+        raise ValueError("num_persistent_blocks must be positive")
     if num_stages * (block_M + block_N) * block_K * 2 > 131072:
         raise ValueError("BF16 WASP LDS footprint exceeds 128 KiB")
 
@@ -336,7 +295,7 @@ def gemm_bf16_wasp_bias(
     else:
         grid_size = min(num_persistent_blocks, total_blocks)
     l1_limit = hytis["n1_tiles"] if hytis is not None else total_blocks
-    max_l1_iters = tl.cdiv(l1_limit, grid_size)
+    full_rounds, last_round_ctas = divmod(l1_limit, grid_size)
 
     group_oc_tiles_on_die = (
         group_oc_tiles_on_die
@@ -350,7 +309,6 @@ def gemm_bf16_wasp_bias(
         )
     else:
         tile_layout_kind, tile_group_size = "row", 1
-    has_next_tile = (total_blocks > grid_size) or (hytis is not None and not hytis["lo_only"])
 
     half_M = block_M // 2
     check_m = M % block_M != 0
@@ -363,9 +321,8 @@ def gemm_bf16_wasp_bias(
     mmac_annotations = {"tl.hcu_mmac_lit": 0, "trans_c": 1}
 
     stage_mask = num_stages - 1
-    phase_shift = 1 if num_stages == 2 else 2
+    phase_shift = 1
     period_mask = 2 * num_stages - 1
-    stage_free, stage_ready = _ABARRIER_SLOT_OFFSET, _ABARRIER_SLOT_OFFSET + 4
 
     l1_store_fn = (
         f"bf16_wasp::store_bf16_m32<{half_M}, {block_N}, {int(has_bias)}, {int(check_m)}, {int(check_n)}>"
@@ -385,123 +342,68 @@ def gemm_bf16_wasp_bias(
 
     @T.macro
     def wait_slot(barrier, phase):
-        if use_s_barrier:
-            T.call_extern("tl::abarrier_wait_poll", barrier, phase, dtype="void")
-        else:
-            T.abarrier_try_wait(barrier, phase)
+        T.call_extern("tl::abarrier_wait_poll", barrier, phase, dtype="void")
 
     @T.macro
     def producer_step(
-        A, B, A0_shared, A1_shared, B_shared, m_base, n_base, cur_half_m, step_idx, phase_base, use_4stage, rendezvous,
+        A, B, A0_shared, A1_shared, B_shared, m_base, n_base, cur_half_m, step_idx, phase_base, rendezvous,
     ):
         gstep = phase_base + step_idx
         slot = gstep & stage_mask
         phase = (gstep >> phase_shift) & 1
         k_base = step_idx * block_K
-        if use_4stage:
-            T.abarrier_try_wait(stage_free + slot, phase)
-            T.abarrier_seq(stage_ready + slot)
-            T.matrix_load(A[m_base, k_base], A0_shared[slot, :, :], annotations=mls_ann_a)
-            T.matrix_load(A[m_base + cur_half_m, k_base], A1_shared[slot, :, :], annotations=mls_ann_a)
-            T.matrix_load(B[n_base, k_base], B_shared[slot, :, :], annotations=mls_ann_b)
-            T.abarrier_arrive(stage_ready + slot)
-        else:
-            # 2-stage independent A0 / B / A1 handoffs (slots 1..12)
-            wait_slot(A_FREE_PING + slot * 2, phase)
-            T.abarrier_seq(A_READY_PING + slot * 2)
-            T.matrix_load(A[m_base, k_base], A0_shared[slot, :, :], annotations=mls_ann_a)
-            T.abarrier_arrive(A_READY_PING + slot * 2)
+        wait_slot(A_FREE_PING + slot * 2, phase)
+        T.abarrier_seq(A_READY_PING + slot * 2)
+        T.matrix_load(A[m_base, k_base], A0_shared[slot, :, :], annotations=mls_ann_a)
+        T.abarrier_arrive(A_READY_PING + slot * 2)
 
-            wait_slot(B_FREE_PING + slot * 2, phase)
-            T.abarrier_seq(B_READY_PING + slot * 2)
-            T.matrix_load(B[n_base, k_base], B_shared[slot, :, :], annotations=mls_ann_b)
-            T.abarrier_arrive(B_READY_PING + slot * 2)
+        wait_slot(B_FREE_PING + slot * 2, phase)
+        T.abarrier_seq(B_READY_PING + slot * 2)
+        T.matrix_load(B[n_base, k_base], B_shared[slot, :, :], annotations=mls_ann_b)
+        T.abarrier_arrive(B_READY_PING + slot * 2)
 
-            wait_slot(A1_FREE_PING + slot * 2, phase)
-            T.abarrier_seq(A1_READY_PING + slot * 2)
-            T.matrix_load(A[m_base + cur_half_m, k_base], A1_shared[slot, :, :], annotations=mls_ann_a)
-            T.abarrier_arrive(A1_READY_PING + slot * 2)
-            if rendezvous:
-                T.sched_barrier(0)
-                T.sync_warp()
-                T.sched_barrier(0)
+        wait_slot(A1_FREE_PING + slot * 2, phase)
+        T.abarrier_seq(A1_READY_PING + slot * 2)
+        T.matrix_load(A[m_base + cur_half_m, k_base], A1_shared[slot, :, :], annotations=mls_ann_a)
+        T.abarrier_arrive(A1_READY_PING + slot * 2)
+        if rendezvous:
+            T.sched_barrier(0)
+            T.sync_warp()
+            T.sched_barrier(0)
 
     @T.macro
-    def produce_tile(A, B, A0_shared, A1_shared, B_shared, m_base, n_base, cur_half_m, phase_base, use_4stage):
-        if use_s_barrier:
-            for step_idx in T.unroll(2 * min(full_k_pairs, 1)):
-                producer_step(A, B, A0_shared, A1_shared, B_shared, m_base, n_base, cur_half_m, step_idx, phase_base, False, False)
-            if full_k_pairs > 1:
-                for pair in T.Serial(1, full_k_pairs, annotations={"tl.hcu_loop_unroll_disable": True}):
-                    producer_step(A, B, A0_shared, A1_shared, B_shared, m_base, n_base, cur_half_m, pair * 2, phase_base, False, False)
-                    producer_step(A, B, A0_shared, A1_shared, B_shared, m_base, n_base, cur_half_m, pair * 2 + 1, phase_base, False, True)
-            if steps % 2:
-                producer_step(A, B, A0_shared, A1_shared, B_shared, m_base, n_base, cur_half_m, steps - 1, phase_base, False, False)
-        else:
-            for step_idx in T.Serial(steps, annotations={"tl.hcu_loop_unroll_disable": True}):
-                producer_step(A, B, A0_shared, A1_shared, B_shared, m_base, n_base, cur_half_m, step_idx, phase_base, use_4stage, False)
-
+    def produce_tile(A, B, A0_shared, A1_shared, B_shared, m_base, n_base, cur_half_m, phase_base):
+        for step_idx in T.unroll(2 * min(full_k_pairs, 1)):
+            producer_step(A, B, A0_shared, A1_shared, B_shared, m_base, n_base, cur_half_m, step_idx, phase_base, False)
+        if full_k_pairs > 1:
+            for pair in T.Serial(1, full_k_pairs, annotations={"tl.hcu_loop_unroll_disable": True}):
+                producer_step(A, B, A0_shared, A1_shared, B_shared, m_base, n_base, cur_half_m, pair * 2, phase_base, False)
+                producer_step(A, B, A0_shared, A1_shared, B_shared, m_base, n_base, cur_half_m, pair * 2 + 1, phase_base, True)
+        if steps % 2:
+            producer_step(A, B, A0_shared, A1_shared, B_shared, m_base, n_base, cur_half_m, steps - 1, phase_base, False)
     @T.macro
-    def read_slot(a_shared, b_shared, a_frag, b_frag, slot, phase, a_free, a_ready, weight_first, use_4stage):
-        if use_4stage:
-            T.abarrier_try_wait(stage_ready + slot, phase)
-            if weight_first:
-                T.ds_read_format(b_shared[slot, :, :], b_frag, alt=2)
-                T.ds_read_format(a_shared[slot, :, :], a_frag)
-            else:
-                T.ds_read_format(a_shared[slot, :, :], a_frag)
-                T.ds_read_format(b_shared[slot, :, :], b_frag, alt=2)
-            T.abarrier_arrive(stage_free + slot)
-        else:
-            if weight_first:
-                wait_slot(B_READY_PING + slot * 2, phase)
-                T.ds_read_format(b_shared[slot, :, :], b_frag, alt=2)
-                T.abarrier_arrive(B_FREE_PING + slot * 2)
-                wait_slot(a_ready + slot * 2, phase)
-                T.ds_read_format(a_shared[slot, :, :], a_frag)
-                T.abarrier_arrive(a_free + slot * 2)
-            else:
-                wait_slot(a_ready + slot * 2, phase)
-                T.ds_read_format(a_shared[slot, :, :], a_frag)
-                T.abarrier_arrive(a_free + slot * 2)
-                wait_slot(B_READY_PING + slot * 2, phase)
-                T.ds_read_format(b_shared[slot, :, :], b_frag, alt=2)
-                T.abarrier_arrive(B_FREE_PING + slot * 2)
-
-    @T.macro
-    def consume_pair(
-        a_shared, b_shared, a_frag, b_frag, accum, a_free, a_ready, weight_first,
-        ping_slot, ping_phase, pong_slot, pong_phase, clear, use_4stage,
-    ):
-        read_slot(a_shared, b_shared, a_frag, b_frag, ping_slot, ping_phase, a_free, a_ready, weight_first, use_4stage)
+    def read_slot(a_shared, b_shared, a_frag, b_frag, slot, phase, a_free, a_ready, weight_first):
         if weight_first:
-            T.ebarrier_sync_cnt(CONSUMER_PING_EBAR_ID, num_consumer_waves)
-            T.sched_barrier(0)
+            wait_slot(B_READY_PING + slot * 2, phase)
+            T.ds_read_format(b_shared[slot, :, :], b_frag, alt=2)
+            T.abarrier_arrive(B_FREE_PING + slot * 2)
+            wait_slot(a_ready + slot * 2, phase)
+            T.ds_read_format(a_shared[slot, :, :], a_frag)
+            T.abarrier_arrive(a_free + slot * 2)
         else:
-            T.ebarrier_arrive(CONSUMER_PING_EBAR_ID, num_consumer_waves)
-            T.call_extern("tl::set_prio<1>", dtype="void")
-        T.gemm(a_frag, b_frag, accum, clear_accum=clear, transpose_B=True, k_pack=1, annotations=mmac_annotations)
-        if weight_first:
-            T.sched_barrier(0)
-            T.ebarrier_arrive(CONSUMER_PONG_EBAR_ID, num_consumer_waves)
-            T.sched_barrier(0)
-        else:
-            T.call_extern("tl::set_prio<0>", dtype="void")
-        read_slot(a_shared, b_shared, a_frag, b_frag, pong_slot, pong_phase, a_free, a_ready, weight_first, use_4stage)
-        if weight_first:
-            T.call_extern("tl::set_prio<2>", dtype="void")
-        else:
-            T.ebarrier_sync_cnt(CONSUMER_PONG_EBAR_ID, num_consumer_waves)
-            T.call_extern("tl::set_prio<3>", dtype="void")
-        T.gemm(a_frag, b_frag, accum, transpose_B=True, k_pack=1, annotations=mmac_annotations)
-        T.call_extern("tl::set_prio<0>", dtype="void")
+            wait_slot(a_ready + slot * 2, phase)
+            T.ds_read_format(a_shared[slot, :, :], a_frag)
+            T.abarrier_arrive(a_free + slot * 2)
+            wait_slot(B_READY_PING + slot * 2, phase)
+            T.ds_read_format(b_shared[slot, :, :], b_frag, alt=2)
+            T.abarrier_arrive(B_FREE_PING + slot * 2)
 
     @T.macro
     def consume_cta_pair(
         a_shared, b_shared, a, b, a_pong, b_pong, accum, a_free, a_ready, is_c1, ping_step, first, next_pair,
     ):
         pong_step = ping_step + 1
-        read_slot(a_shared, b_shared, a, b, ping_step & 1, (ping_step >> 1) & 1, a_free, a_ready, is_c1, False)
+        read_slot(a_shared, b_shared, a, b, ping_step & 1, (ping_step >> 1) & 1, a_free, a_ready, is_c1)
         T.call_extern("tl::set_prio<3>", dtype="void")
         if not is_c1 and not first:
             T.sync_warp()
@@ -509,7 +411,7 @@ def gemm_bf16_wasp_bias(
         T.gemm(a, b, accum, clear_accum=first, transpose_B=True, k_pack=1, annotations=mmac_annotations)
         T.call_extern("tl::set_prio<0>", dtype="void")
         T.sched_barrier(0)
-        read_slot(a_shared, b_shared, a_pong, b_pong, pong_step & 1, (pong_step >> 1) & 1, a_free, a_ready, is_c1, False)
+        read_slot(a_shared, b_shared, a_pong, b_pong, pong_step & 1, (pong_step >> 1) & 1, a_free, a_ready, is_c1)
         if is_c1:
             T.call_extern("tl::set_prio<1>", dtype="void")
         else:
@@ -525,7 +427,7 @@ def gemm_bf16_wasp_bias(
     def consumer_group_tile(
         A_half_shared, B_shared, A_frag, B_frag, C_loc,
         Bias, C_out, m_base, n_base, cur_half_m, k_base_step,
-        is_c1, use_4stage, store_fn_name,
+        is_c1, store_fn_name,
     ):
         a_off = cur_half_m if is_c1 else 0
         wave_base = 8 if is_c1 else 4
@@ -533,57 +435,32 @@ def gemm_bf16_wasp_bias(
         a_free = A1_FREE_PING if is_c1 else A_FREE_PING
         a_ready = A1_READY_PING if is_c1 else A_READY_PING
 
-        if use_s_barrier:
-            if full_k_pairs:
-                a_pong = T.alloc_fragment(A_frag.shape, dtype)
-                b_pong = T.alloc_fragment(B_frag.shape, dtype)
-                consume_cta_pair(
-                    A_half_shared, B_shared, A_frag, B_frag, a_pong, b_pong, C_loc,
-                    a_free, a_ready, is_c1, k_base_step, True, full_k_pairs > 1,
-                )
-                loop_end = full_k_pairs - 1 if is_c1 else full_k_pairs
-                if loop_end > 1:
-                    for pair in T.Serial(1, loop_end, annotations={"tl.hcu_loop_unroll_disable": True}):
-                        consume_cta_pair(
-                            A_half_shared, B_shared, A_frag, B_frag, a_pong, b_pong, C_loc,
-                            a_free, a_ready, is_c1, k_base_step + pair * 2, False, True,
-                        )
-                if is_c1 and full_k_pairs > 1:
+        if full_k_pairs:
+            a_pong = T.alloc_fragment(A_frag.shape, dtype)
+            b_pong = T.alloc_fragment(B_frag.shape, dtype)
+            consume_cta_pair(
+                A_half_shared, B_shared, A_frag, B_frag, a_pong, b_pong, C_loc,
+                a_free, a_ready, is_c1, k_base_step, True, full_k_pairs > 1,
+            )
+            loop_end = full_k_pairs - 1 if is_c1 else full_k_pairs
+            if loop_end > 1:
+                for pair in T.Serial(1, loop_end, annotations={"tl.hcu_loop_unroll_disable": True}):
                     consume_cta_pair(
                         A_half_shared, B_shared, A_frag, B_frag, a_pong, b_pong, C_loc,
-                        a_free, a_ready, is_c1, k_base_step + (full_k_pairs - 1) * 2, False, False,
+                        a_free, a_ready, is_c1, k_base_step + pair * 2, False, True,
                     )
-        elif steps >= 2:
-            s0 = k_base_step
-            s1 = k_base_step + 1
-            consume_pair(
-                A_half_shared, B_shared, A_frag, B_frag, C_loc, a_free, a_ready, is_c1,
-                s0 & stage_mask, (s0 >> phase_shift) & 1,
-                s1 & stage_mask, (s1 >> phase_shift) & 1,
-                True, use_4stage,
-            )
-        if not use_s_barrier and steps >= 4:
-            for pair in T.Serial(1, steps // 2, annotations={"tl.hcu_loop_unroll_disable": True}):
-                s0 = k_base_step + pair * 2
-                s1 = s0 + 1
-                consume_pair(
-                    A_half_shared, B_shared, A_frag, B_frag, C_loc, a_free, a_ready, is_c1,
-                    s0 & stage_mask, (s0 >> phase_shift) & 1,
-                    s1 & stage_mask, (s1 >> phase_shift) & 1,
-                    False, use_4stage,
+            if is_c1 and full_k_pairs > 1:
+                consume_cta_pair(
+                    A_half_shared, B_shared, A_frag, B_frag, a_pong, b_pong, C_loc,
+                    a_free, a_ready, is_c1, k_base_step + (full_k_pairs - 1) * 2, False, False,
                 )
         if steps % 2:
             s_last = k_base_step + steps - 1
             read_slot(
                 A_half_shared, B_shared, A_frag, B_frag,
                 s_last & stage_mask, (s_last >> phase_shift) & 1,
-                a_free, a_ready, is_c1, use_4stage,
+                a_free, a_ready, is_c1,
             )
-            if not use_s_barrier:
-                if is_c1 or has_next_tile:
-                    T.ebarrier_sync_cnt(CONSUMER_PING_EBAR_ID, num_consumer_waves)
-                else:
-                    T.ebarrier_arrive(CONSUMER_PING_EBAR_ID, num_consumer_waves)
             T.gemm(A_frag, B_frag, C_loc, clear_accum=(steps == 1), transpose_B=True, k_pack=1, annotations=mmac_annotations)
         T.sched_barrier(0)
 
@@ -599,8 +476,6 @@ def gemm_bf16_wasp_bias(
             wave_base,
             dtype="void",
         )
-
-    use_4stage = num_stages == 4
 
     @T.prim_func
     def _gemm_bf16_wasp(
@@ -619,6 +494,7 @@ def gemm_bf16_wasp_bias(
                 if group_oc_tiles_on_die
                 else raw_block_id
             )
+            l1_iters = full_rounds + T.if_then_else(block_id < last_round_ctas, 1, 0) if last_round_ctas else full_rounds
 
             if lo_only:
                 if group_oc_tiles_on_die:
@@ -663,153 +539,122 @@ def gemm_bf16_wasp_bias(
                 C_l2_1 = T.alloc_fragment((l2_hm, l2_bn), accum_dtype)
 
             # Initialize ABarriers (shifted by +1 per 1208 erratum)
-            if use_4stage:
-                T.abarrier_init(stage_free + 0, num_consumer_waves)
-                T.abarrier_init(stage_free + 1, num_consumer_waves)
-                T.abarrier_init(stage_free + 2, num_consumer_waves)
-                T.abarrier_init(stage_free + 3, num_consumer_waves)
-                T.abarrier_init(stage_ready + 0, num_producer_waves)
-                T.abarrier_init(stage_ready + 1, num_producer_waves)
-                T.abarrier_init(stage_ready + 2, num_producer_waves)
-                T.abarrier_init(stage_ready + 3, num_producer_waves)
-            else:
-                T.abarrier_init(A_FREE_PING, num_consumer_waves_per_group)
-                T.abarrier_init(A_READY_PING, num_producer_waves)
-                T.abarrier_init(A_FREE_PONG, num_consumer_waves_per_group)
-                T.abarrier_init(A_READY_PONG, num_producer_waves)
-                T.abarrier_init(A1_FREE_PING, num_consumer_waves_per_group)
-                T.abarrier_init(A1_READY_PING, num_producer_waves)
-                T.abarrier_init(A1_FREE_PONG, num_consumer_waves_per_group)
-                T.abarrier_init(A1_READY_PONG, num_producer_waves)
-                T.abarrier_init(B_FREE_PING, num_consumer_waves)
-                T.abarrier_init(B_READY_PING, num_producer_waves)
-                T.abarrier_init(B_FREE_PONG, num_consumer_waves)
-                T.abarrier_init(B_READY_PONG, num_producer_waves)
+            T.abarrier_init(A_FREE_PING, num_consumer_waves_per_group)
+            T.abarrier_init(A_READY_PING, num_producer_waves)
+            T.abarrier_init(A_FREE_PONG, num_consumer_waves_per_group)
+            T.abarrier_init(A_READY_PONG, num_producer_waves)
+            T.abarrier_init(A1_FREE_PING, num_consumer_waves_per_group)
+            T.abarrier_init(A1_READY_PING, num_producer_waves)
+            T.abarrier_init(A1_FREE_PONG, num_consumer_waves_per_group)
+            T.abarrier_init(A1_READY_PONG, num_producer_waves)
+            T.abarrier_init(B_FREE_PING, num_consumer_waves)
+            T.abarrier_init(B_READY_PING, num_producer_waves)
+            T.abarrier_init(B_FREE_PONG, num_consumer_waves)
+            T.abarrier_init(B_READY_PONG, num_producer_waves)
             with T.attr(0, "pragma_import_c", CONV_WASP_SOURCE + BF16_STORE_SOURCE):
-                if use_s_barrier:
-                    T.sync_warp()
-                else:
-                    T.ebarrier_sync_cnt(EBAR_ID, num_producer_waves + num_consumer_waves)
+                T.sync_warp()
 
             if tx < producer_tx:
-                T.set_max_nreg(16 if use_s_barrier else MLS_PRODUCER_MAX_NREG_3BR, 0)
+                T.set_max_nreg(16, 0)
                 if lo_only:
-                    produce_tile(A, B, a0_shared, a1_shared, b_shared, lo_m_base, lo_n_base, l2_hm, 0, use_4stage)
+                    produce_tile(A, B, a0_shared, a1_shared, b_shared, lo_m_base, lo_n_base, l2_hm, 0)
                 else:
-                    for block_iter in T.Serial(max_l1_iters):
+                    for block_iter in T.Serial(l1_iters):
                         raw_tid = block_iter * grid_size + block_id
-                        if T.cast(raw_tid, "uint32") < l1_limit:
-                            by, bx = _map_tile_id_tir(raw_tid, m_blocks, n_blocks, tile_layout_kind, tile_group_size)
-                            m_base = by * block_M
-                            n_base = bx * block_N
-                            pbase = (block_iter * steps) & period_mask
-                            produce_tile(A, B, a0_shared, a1_shared, b_shared, m_base, n_base, half_M, pbase, use_4stage)
+                        by, bx = _map_tile_id_tir(raw_tid, m_blocks, n_blocks, tile_layout_kind, tile_group_size)
+                        m_base = by * block_M
+                        n_base = bx * block_N
+                        pbase = (block_iter * steps) & period_mask
+                        produce_tile(A, B, a0_shared, a1_shared, b_shared, m_base, n_base, half_M, pbase)
                     if hytis is not None and not hytis["lo_only"]:
                         if block_id < hytis["n2_tiles"]:
-                            if use_s_barrier:
-                                T.sync_warp()
+                            T.sync_warp()
                             l2_bm, l2_bn, l2_hm = hytis["l2_block_m"], hytis["l2_block_n"], hytis["l2_half_m"]
                             parent_tid = hytis["n1_tiles"] + block_id // hytis["factor"]
                             sub_id = block_id % hytis["factor"]
                             p_by, p_bx = _map_tile_id_tir(parent_tid, m_blocks, n_blocks, tile_layout_kind, tile_group_size)
                             m_base = p_by * block_M + (sub_id // hytis["sub_n"]) * l2_bm
                             n_base = p_bx * block_N + (sub_id % hytis["sub_n"]) * l2_bn
-                            pbase = (max_l1_iters * steps) & period_mask
-                            produce_tile(A, B, a0_l2_shared, a1_l2_shared, b_l2_shared, m_base, n_base, l2_hm, pbase, use_4stage)
+                            pbase = (l1_iters * steps) & period_mask
+                            produce_tile(A, B, a0_l2_shared, a1_l2_shared, b_l2_shared, m_base, n_base, l2_hm, pbase)
 
             elif tx < consumer0_tx:
                 T.set_max_nreg(MLS_CONSUMER_MAX_NREG_3BR, 0)
-                if use_4stage:
-                    T.abarrier_arrive(stage_free + 0)
-                    T.abarrier_arrive(stage_free + 1)
-                    T.abarrier_arrive(stage_free + 2)
-                    T.abarrier_arrive(stage_free + 3)
-                else:
-                    T.abarrier_arrive(A_FREE_PING)
-                    T.abarrier_arrive(A_FREE_PONG)
-                    T.abarrier_arrive(B_FREE_PING)
-                    T.abarrier_arrive(B_FREE_PONG)
+                T.abarrier_arrive(A_FREE_PING)
+                T.abarrier_arrive(A_FREE_PONG)
+                T.abarrier_arrive(B_FREE_PING)
+                T.abarrier_arrive(B_FREE_PONG)
 
                 if lo_only:
                     consumer_group_tile(
                         a0_shared, b_shared, A_l2_c0, B_l2_c0, C_l2_0,
-                        Bias, C, lo_m_base, lo_n_base, l2_hm, 0, False, use_4stage, l2_store_fn,
+                        Bias, C, lo_m_base, lo_n_base, l2_hm, 0, False, l2_store_fn,
                     )
                 else:
-                    for block_iter in T.Serial(max_l1_iters):
+                    for block_iter in T.Serial(l1_iters):
                         raw_tid = block_iter * grid_size + block_id
-                        if T.cast(raw_tid, "uint32") < l1_limit:
-                            by, bx = _map_tile_id_tir(raw_tid, m_blocks, n_blocks, tile_layout_kind, tile_group_size)
-                            m_base = by * block_M
-                            n_base = bx * block_N
-                            pbase = (block_iter * steps) & period_mask
-                            consumer_group_tile(
-                                a0_shared, b_shared, A_c0, B_c0, C_loc0,
-                                Bias, C, m_base, n_base, half_M, pbase, False, use_4stage, l1_store_fn,
-                            )
+                        by, bx = _map_tile_id_tir(raw_tid, m_blocks, n_blocks, tile_layout_kind, tile_group_size)
+                        m_base = by * block_M
+                        n_base = bx * block_N
+                        pbase = (block_iter * steps) & period_mask
+                        consumer_group_tile(
+                            a0_shared, b_shared, A_c0, B_c0, C_loc0,
+                            Bias, C, m_base, n_base, half_M, pbase, False, l1_store_fn,
+                        )
                     if hytis is not None and not hytis["lo_only"]:
                         if block_id < hytis["n2_tiles"]:
-                            if use_s_barrier:
-                                T.sync_warp()
+                            T.sync_warp()
                             l2_bm, l2_bn, l2_hm = hytis["l2_block_m"], hytis["l2_block_n"], hytis["l2_half_m"]
                             parent_tid = hytis["n1_tiles"] + block_id // hytis["factor"]
                             sub_id = block_id % hytis["factor"]
                             p_by, p_bx = _map_tile_id_tir(parent_tid, m_blocks, n_blocks, tile_layout_kind, tile_group_size)
                             m_base = p_by * block_M + (sub_id // hytis["sub_n"]) * l2_bm
                             n_base = p_bx * block_N + (sub_id % hytis["sub_n"]) * l2_bn
-                            pbase = (max_l1_iters * steps) & period_mask
+                            pbase = (l1_iters * steps) & period_mask
                             consumer_group_tile(
                                 a0_l2_shared, b_l2_shared, A_l2_c0, B_l2_c0, C_l2_0,
-                                Bias, C, m_base, n_base, l2_hm, pbase, False, use_4stage, l2_store_fn,
+                                Bias, C, m_base, n_base, l2_hm, pbase, False, l2_store_fn,
                             )
 
             else:
                 T.set_max_nreg(MLS_CONSUMER_MAX_NREG_3BR, 0)
-                if use_4stage:
-                    T.abarrier_arrive(stage_free + 0)
-                    T.abarrier_arrive(stage_free + 1)
-                    T.abarrier_arrive(stage_free + 2)
-                    T.abarrier_arrive(stage_free + 3)
-                else:
-                    T.abarrier_arrive(A1_FREE_PING)
-                    T.abarrier_arrive(A1_FREE_PONG)
-                    T.abarrier_arrive(B_FREE_PING)
-                    T.abarrier_arrive(B_FREE_PONG)
+                T.abarrier_arrive(A1_FREE_PING)
+                T.abarrier_arrive(A1_FREE_PONG)
+                T.abarrier_arrive(B_FREE_PING)
+                T.abarrier_arrive(B_FREE_PONG)
 
                 if lo_only:
                     consumer_group_tile(
                         a1_shared, b_shared, A_l2_c1, B_l2_c1, C_l2_1,
-                        Bias, C, lo_m_base, lo_n_base, l2_hm, 0, True, use_4stage, l2_store_fn,
+                        Bias, C, lo_m_base, lo_n_base, l2_hm, 0, True, l2_store_fn,
                     )
                 else:
-                    for block_iter in T.Serial(max_l1_iters):
+                    for block_iter in T.Serial(l1_iters):
                         raw_tid = block_iter * grid_size + block_id
-                        if T.cast(raw_tid, "uint32") < l1_limit:
-                            by, bx = _map_tile_id_tir(raw_tid, m_blocks, n_blocks, tile_layout_kind, tile_group_size)
-                            m_base = by * block_M
-                            n_base = bx * block_N
-                            pbase = (block_iter * steps) & period_mask
-                            consumer_group_tile(
-                                a1_shared, b_shared, A_c1, B_c1, C_loc1,
-                                Bias, C, m_base, n_base, half_M, pbase, True, use_4stage, l1_store_fn,
-                            )
+                        by, bx = _map_tile_id_tir(raw_tid, m_blocks, n_blocks, tile_layout_kind, tile_group_size)
+                        m_base = by * block_M
+                        n_base = bx * block_N
+                        pbase = (block_iter * steps) & period_mask
+                        consumer_group_tile(
+                            a1_shared, b_shared, A_c1, B_c1, C_loc1,
+                            Bias, C, m_base, n_base, half_M, pbase, True, l1_store_fn,
+                        )
                     if hytis is not None and not hytis["lo_only"]:
                         if block_id < hytis["n2_tiles"]:
-                            if use_s_barrier:
-                                T.sync_warp()
+                            T.sync_warp()
                             l2_bm, l2_bn, l2_hm = hytis["l2_block_m"], hytis["l2_block_n"], hytis["l2_half_m"]
                             parent_tid = hytis["n1_tiles"] + block_id // hytis["factor"]
                             sub_id = block_id % hytis["factor"]
                             p_by, p_bx = _map_tile_id_tir(parent_tid, m_blocks, n_blocks, tile_layout_kind, tile_group_size)
                             m_base = p_by * block_M + (sub_id // hytis["sub_n"]) * l2_bm
                             n_base = p_bx * block_N + (sub_id % hytis["sub_n"]) * l2_bn
-                            pbase = (max_l1_iters * steps) & period_mask
+                            pbase = (l1_iters * steps) & period_mask
                             consumer_group_tile(
                                 a1_l2_shared, b_l2_shared, A_l2_c1, B_l2_c1, C_l2_1,
-                                Bias, C, m_base, n_base, l2_hm, pbase, True, use_4stage, l2_store_fn,
+                                Bias, C, m_base, n_base, l2_hm, pbase, True, l2_store_fn,
                             )
 
-    return _gemm_bf16_wasp.with_attr("global_symbol", "_gemm_bf16_wasp_s_barrier") if use_s_barrier else _gemm_bf16_wasp
+    return _gemm_bf16_wasp.with_attr("global_symbol", "_gemm_bf16_wasp_s_barrier")
 
 
 def auto_select_gfx946_schedule(M: int, N: int, K: int, num_cus: int) -> dict:
@@ -824,20 +669,11 @@ def auto_select_gfx946_schedule(M: int, N: int, K: int, num_cus: int) -> dict:
     use_hytis = True
     block_M = 256
 
-    if num_cus == 48 and M == 784:
-        # On single-die sb (48 CUs), M=784 with BM=256 has 36 tiles (rem=36), which cannot
-        # subdivide into <= 48 CUs. Direct BM=128 gives 63 tiles across 48 CUs.
-        # However, as measured on PMD sb, BM=256 (36 CUs utilized) achieves 29.61 us (93.7 TFLOP/s)
-        # while BM=128 takes 44.76 us (2s) / 35.22 us (4s) due to smaller tile M efficiency.
-        # So BM=256 remains superior even for M=784 on sb.
-        block_M = 256
-
     # Dual-die swizzle: enable on sbx2 (num_cus=96)
     m_blocks = (M + block_M - 1) // block_M
     n_blocks = (N + block_N - 1) // block_N
     die_swizzle = (num_cus >= 96 and (m_blocks * n_blocks) >= num_cus)
-    use_s_barrier = num_cus == 96 and (N, K) == (1152, 1536) and M in (784, 12544)
-    if use_s_barrier:
+    if num_cus == 96 and (M, N, K) == (784, 1152, 1536):
         die_swizzle = True
 
     return dict(
@@ -847,7 +683,7 @@ def auto_select_gfx946_schedule(M: int, N: int, K: int, num_cus: int) -> dict:
         num_stages=num_stages,
         use_hytis=use_hytis,
         group_oc_tiles_on_die=die_swizzle,
-        use_s_barrier=use_s_barrier,
+        use_s_barrier=True,
     )
 
 
@@ -867,16 +703,34 @@ def conv3d_bf16_gfx946(
     auto_schedule: bool = True,
     **kernel_opts,
 ) -> torch.Tensor:
-    """Run BF16 Conv3d; use_s_barrier in kernel_opts overrides PatchEmbed synchronization."""
-    assert x.ndim == 5 and weight.ndim == 5
-    assert x.dtype == torch.bfloat16 and weight.dtype == torch.bfloat16
-    assert x.is_contiguous() and weight.is_contiguous()
+    """Run BF16 Conv3d with a complete K reduction per output tile."""
+    if kernel_opts.pop("split_k", 1) != 1:
+        raise ValueError("BF16 Conv3d requires split_k=1")
+    if num_persistent_blocks is not None and (type(num_persistent_blocks) is not int or num_persistent_blocks <= 0):
+        raise ValueError("num_persistent_blocks must be a positive integer")
+    for name, tensor in (("x", x), ("weight", weight), ("bias", bias)):
+        if name == "bias" and tensor is None:
+            continue
+        if not isinstance(tensor, torch.Tensor) or tensor.dtype != torch.bfloat16:
+            raise TypeError(f"{name} must be a BF16 tensor")
+        if tensor.device != x.device or not tensor.is_contiguous():
+            raise ValueError(f"{name} must be contiguous and on the input device")
+    if x.ndim != 5 or weight.ndim != 5 or min(*x.shape, *weight.shape) <= 0:
+        raise ValueError("x and weight must have five positive dimensions")
     N_b, IC, D, H, W = x.shape
     OC, W_IC, KD, KH, KW = weight.shape
-    assert IC == W_IC
+    if IC != W_IC:
+        raise ValueError("input channels must match weight")
+    if bias is not None and bias.shape != (OC,):
+        raise ValueError(f"bias must have shape ({OC},)")
     st = _triple(stride)
     pad = _triple(padding)
     dil = _triple(dilation)
+    if min(st) <= 0 or min(dil) <= 0 or min(pad) < 0:
+        raise ValueError("stride and dilation must be positive and padding nonnegative")
+    if any(size + 2 * padding_dim <= rate * (width - 1)
+           for size, padding_dim, rate, width in zip(x.shape[2:], pad, dil, weight.shape[2:])):
+        raise ValueError("effective kernel exceeds padded input")
 
     if is_zerocopy_patchembed(D, H, W, (KD, KH, KW), st, pad, dil):
         M = N_b
@@ -911,7 +765,6 @@ def conv3d_bf16_gfx946(
         block_N=kernel_opts.get("block_N", 64),
         block_K=kernel_opts.get("block_K", 32),
         threads=kernel_opts.get("threads", 256),
-        split_k=kernel_opts.get("split_k", 1),
         k_pack=kernel_opts.get("k_pack", 1),
         swizzle_panel=kernel_opts.get("swizzle_panel", 0),
         double_lds=kernel_opts.get("double_lds", False),

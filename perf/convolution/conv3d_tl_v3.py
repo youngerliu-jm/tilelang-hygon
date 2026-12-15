@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""General BF16 Conv3d with register prefetch and optional Split-K."""
+"""General BF16 Conv3d with register prefetch and full K reduction."""
 
 from functools import lru_cache
 from typing import Optional, Tuple, Union
 
-import torch
 import tilelang
 import tilelang.language as T
 
@@ -51,7 +50,6 @@ def _make_conv3d_v3_prim_func(
     block_N: int = 128,
     block_K: int = 64,
     threads: int = 512,
-    split_k: int = 1,
     k_pack: int = 2,
     swizzle_panel: int = 8,
     double_lds: bool = True,
@@ -70,7 +68,6 @@ def _make_conv3d_v3_prim_func(
     KH_KW = KH * KW
 
     total_k_tiles = (K + block_K - 1) // block_K
-    k_tiles_per_split = (total_k_tiles + split_k - 1) // split_k
     dtype = "bfloat16"
     accum_dtype = "float32"
 
@@ -180,158 +177,60 @@ def _make_conv3d_v3_prim_func(
 
             T.gemm(A_s, B_s, C_local, k_pack=k_pack, transpose_B=True)
 
-    if split_k == 1:
-        if has_bias:
-            @T.prim_func
-            def v3_sk1_bias(
-                X: T.Tensor((N, IC, D, H, W), dtype),
-                Weight: T.Tensor((OC, IC, KD, KH, KW), dtype),
-                Bias: T.Tensor((OC,), dtype),
-                Y: T.Tensor((N, OC, OD, OH, OW), dtype),
-            ):
-                with T.Kernel(T.ceildiv(OC, block_N), T.ceildiv(M, block_M), threads=threads) as (bx, by):
-                    if swizzle_panel > 0:
-                        T.use_swizzle(panel_size=swizzle_panel)
-                    C_local = T.alloc_fragment((block_M, block_N), accum_dtype)
-                    W_flat = T.Tensor((OC, K), dtype, Weight.data)
-                    T.clear(C_local)
-                    if double_lds:
-                        run_k_loop_double_lds(X, W_flat, C_local, bx, by, 0, total_k_tiles)
-                    else:
-                        run_k_loop_single_lds(X, W_flat, C_local, bx, by, 0, total_k_tiles)
-
-                    for i, j in T.Parallel(block_M, block_N):
-                        m = by * block_M + i
-                        oc_idx = bx * block_N + j
-                        if m < M and oc_idx < OC:
-                            n_idx = m // OD_OH_OW
-                            m_rem = m % OD_OH_OW
-                            od_idx = m_rem // OH_OW
-                            m_rem2 = m_rem % OH_OW
-                            oh_idx = m_rem2 // OW
-                            ow_idx = m_rem2 % OW
-                            val = C_local[i, j] + T.cast(Bias[oc_idx], accum_dtype)
-                            Y[n_idx, oc_idx, od_idx, oh_idx, ow_idx] = T.cast(val, dtype)
-
-            return v3_sk1_bias
-        else:
-            @T.prim_func
-            def v3_sk1_nobias(
-                X: T.Tensor((N, IC, D, H, W), dtype),
-                Weight: T.Tensor((OC, IC, KD, KH, KW), dtype),
-                Y: T.Tensor((N, OC, OD, OH, OW), dtype),
-            ):
-                with T.Kernel(T.ceildiv(OC, block_N), T.ceildiv(M, block_M), threads=threads) as (bx, by):
-                    if swizzle_panel > 0:
-                        T.use_swizzle(panel_size=swizzle_panel)
-                    C_local = T.alloc_fragment((block_M, block_N), accum_dtype)
-                    W_flat = T.Tensor((OC, K), dtype, Weight.data)
-                    T.clear(C_local)
-                    if double_lds:
-                        run_k_loop_double_lds(X, W_flat, C_local, bx, by, 0, total_k_tiles)
-                    else:
-                        run_k_loop_single_lds(X, W_flat, C_local, bx, by, 0, total_k_tiles)
-
-                    for i, j in T.Parallel(block_M, block_N):
-                        m = by * block_M + i
-                        oc_idx = bx * block_N + j
-                        if m < M and oc_idx < OC:
-                            n_idx = m // OD_OH_OW
-                            m_rem = m % OD_OH_OW
-                            od_idx = m_rem // OH_OW
-                            m_rem2 = m_rem % OH_OW
-                            oh_idx = m_rem2 // OW
-                            ow_idx = m_rem2 % OW
-                            Y[n_idx, oc_idx, od_idx, oh_idx, ow_idx] = T.cast(C_local[i, j], dtype)
-
-            return v3_sk1_nobias
-    else:
+    if has_bias:
         @T.prim_func
-        def v3_splitk_partial(
+        def v3_sk1_bias(
             X: T.Tensor((N, IC, D, H, W), dtype),
             Weight: T.Tensor((OC, IC, KD, KH, KW), dtype),
-            C_partial: T.Tensor((split_k, M, OC), accum_dtype),
+            Bias: T.Tensor((OC,), dtype),
+            Y: T.Tensor((N, OC, OD, OH, OW), dtype),
         ):
-            with T.Kernel(T.ceildiv(OC, block_N), T.ceildiv(M, block_M), split_k, threads=threads) as (bx, by, bz):
+            with T.Kernel(T.ceildiv(OC, block_N), T.ceildiv(M, block_M), threads=threads) as (bx, by):
                 if swizzle_panel > 0:
                     T.use_swizzle(panel_size=swizzle_panel)
                 C_local = T.alloc_fragment((block_M, block_N), accum_dtype)
                 W_flat = T.Tensor((OC, K), dtype, Weight.data)
-                k_start = bz * k_tiles_per_split
-                k_end = T.min(k_start + k_tiles_per_split, total_k_tiles)
-                k_len = k_end - k_start
                 T.clear(C_local)
                 if double_lds:
-                    run_k_loop_double_lds(X, W_flat, C_local, bx, by, k_start, k_len)
+                    run_k_loop_double_lds(X, W_flat, C_local, bx, by, 0, total_k_tiles)
                 else:
-                    run_k_loop_single_lds(X, W_flat, C_local, bx, by, k_start, k_len)
+                    run_k_loop_single_lds(X, W_flat, C_local, bx, by, 0, total_k_tiles)
 
                 for i, j in T.Parallel(block_M, block_N):
                     m = by * block_M + i
                     oc_idx = bx * block_N + j
                     if m < M and oc_idx < OC:
-                        C_partial[bz, m, oc_idx] = C_local[i, j]
-
-        return v3_splitk_partial
-
-
-def _make_splitk_reduce_prim_func(N, OC, OD, OH, OW, split_k, has_bias=True):
-    M = N * OD * OH * OW
-    OD_OH_OW = OD * OH * OW
-    OH_OW = OH * OW
-    dtype = "bfloat16"
-    accum_dtype = "float32"
-    BM, BN = 16, 128
-
-    if has_bias:
-        @T.prim_func
-        def reduce_bias(
-            C_partial: T.Tensor((split_k, M, OC), accum_dtype),
-            Bias: T.Tensor((OC,), dtype),
-            Y: T.Tensor((N, OC, OD, OH, OW), dtype),
-        ):
-            with T.Kernel(T.ceildiv(OC, BN), T.ceildiv(M, BM), threads=256) as (bx, by):
-                acc = T.alloc_fragment((BM, BN), accum_dtype)
-                for i, j in T.Parallel(BM, BN):
-                    oc_idx = bx * BN + j
-                    acc[i, j] = T.if_then_else(oc_idx < OC, T.cast(Bias[oc_idx], accum_dtype), T.cast(0, accum_dtype))
-                for s in T.serial(split_k):
-                    for i, j in T.Parallel(BM, BN):
-                        m = by * BM + i
-                        oc_idx = bx * BN + j
-                        if m < M and oc_idx < OC:
-                            acc[i, j] = acc[i, j] + C_partial[s, m, oc_idx]
-                for i, j in T.Parallel(BM, BN):
-                    m = by * BM + i
-                    oc_idx = bx * BN + j
-                    if m < M and oc_idx < OC:
                         n_idx = m // OD_OH_OW
                         m_rem = m % OD_OH_OW
                         od_idx = m_rem // OH_OW
                         m_rem2 = m_rem % OH_OW
                         oh_idx = m_rem2 // OW
                         ow_idx = m_rem2 % OW
-                        Y[n_idx, oc_idx, od_idx, oh_idx, ow_idx] = T.cast(acc[i, j], dtype)
+                        val = C_local[i, j] + T.cast(Bias[oc_idx], accum_dtype)
+                        Y[n_idx, oc_idx, od_idx, oh_idx, ow_idx] = T.cast(val, dtype)
 
-        return reduce_bias
+        return v3_sk1_bias
     else:
         @T.prim_func
-        def reduce_nobias(
-            C_partial: T.Tensor((split_k, M, OC), accum_dtype),
+        def v3_sk1_nobias(
+            X: T.Tensor((N, IC, D, H, W), dtype),
+            Weight: T.Tensor((OC, IC, KD, KH, KW), dtype),
             Y: T.Tensor((N, OC, OD, OH, OW), dtype),
         ):
-            with T.Kernel(T.ceildiv(OC, BN), T.ceildiv(M, BM), threads=256) as (bx, by):
-                acc = T.alloc_fragment((BM, BN), accum_dtype)
-                T.clear(acc)
-                for s in T.serial(split_k):
-                    for i, j in T.Parallel(BM, BN):
-                        m = by * BM + i
-                        oc_idx = bx * BN + j
-                        if m < M and oc_idx < OC:
-                            acc[i, j] = acc[i, j] + C_partial[s, m, oc_idx]
-                for i, j in T.Parallel(BM, BN):
-                    m = by * BM + i
-                    oc_idx = bx * BN + j
+            with T.Kernel(T.ceildiv(OC, block_N), T.ceildiv(M, block_M), threads=threads) as (bx, by):
+                if swizzle_panel > 0:
+                    T.use_swizzle(panel_size=swizzle_panel)
+                C_local = T.alloc_fragment((block_M, block_N), accum_dtype)
+                W_flat = T.Tensor((OC, K), dtype, Weight.data)
+                T.clear(C_local)
+                if double_lds:
+                    run_k_loop_double_lds(X, W_flat, C_local, bx, by, 0, total_k_tiles)
+                else:
+                    run_k_loop_single_lds(X, W_flat, C_local, bx, by, 0, total_k_tiles)
+
+                for i, j in T.Parallel(block_M, block_N):
+                    m = by * block_M + i
+                    oc_idx = bx * block_N + j
                     if m < M and oc_idx < OC:
                         n_idx = m // OD_OH_OW
                         m_rem = m % OD_OH_OW
@@ -339,9 +238,9 @@ def _make_splitk_reduce_prim_func(N, OC, OD, OH, OW, split_k, has_bias=True):
                         m_rem2 = m_rem % OH_OW
                         oh_idx = m_rem2 // OW
                         ow_idx = m_rem2 % OW
-                        Y[n_idx, oc_idx, od_idx, oh_idx, ow_idx] = T.cast(acc[i, j], dtype)
+                        Y[n_idx, oc_idx, od_idx, oh_idx, ow_idx] = T.cast(C_local[i, j], dtype)
 
-        return reduce_nobias
+        return v3_sk1_nobias
 
 
 @lru_cache(maxsize=128)
@@ -366,41 +265,21 @@ def get_conv3d_v3_runner(
     swizzle_panel: int = 8,
     double_lds: bool = True,
 ):
-    OD, OH, OW = conv3d_out_shape(D, H, W, kernel_size, stride, padding, dilation)
-    M = N * OD * OH * OW
+    if split_k != 1:
+        raise ValueError("BF16 Conv3d requires split_k=1")
 
     main_func = _make_conv3d_v3_prim_func(
         N=N, IC=IC, D=D, H=H, W=W, OC=OC,
         kernel_size=kernel_size, stride=stride, padding=padding, dilation=dilation,
         has_bias=has_bias, block_M=block_M, block_N=block_N, block_K=block_K,
-        threads=threads, split_k=split_k, k_pack=k_pack,
+        threads=threads, k_pack=k_pack,
         swizzle_panel=swizzle_panel, double_lds=double_lds,
     )
-    if split_k == 1:
-        out_idx = [3] if has_bias else [2]
-        kernel = tilelang.compile(main_func, out_idx=out_idx)
+    out_idx = [3] if has_bias else [2]
+    kernel = tilelang.compile(main_func, out_idx=out_idx)
 
-        def run_sk1(x, weight, bias=None):
-            return kernel(x, weight, bias) if has_bias else kernel(x, weight)
+    def run_sk1(x, weight, bias=None):
+        return kernel(x, weight, bias) if has_bias else kernel(x, weight)
 
-        run_sk1.main_kernel = kernel
-        return run_sk1
-    else:
-        partial_kernel = tilelang.compile(main_func, out_idx=[])
-        reduce_func = _make_splitk_reduce_prim_func(N, OC, OD, OH, OW, split_k, has_bias=has_bias)
-        reduce_kernel = tilelang.compile(reduce_func, out_idx=[2] if has_bias else [1])
-        # Pre-allocate reusable workspace to avoid per-call allocation overhead
-        workspace_cache = {}
-
-        def run_splitk(x, weight, bias=None):
-            dev = x.device
-            ws = workspace_cache.get(dev)
-            if ws is None:
-                ws = torch.empty((split_k, M, OC), device=dev, dtype=torch.float32)
-                workspace_cache[dev] = ws
-            partial_kernel(x, weight, ws)
-            return reduce_kernel(ws, bias) if has_bias else reduce_kernel(ws)
-
-        run_splitk.main_kernel = partial_kernel
-        run_splitk.reduce_kernel = reduce_kernel
-        return run_splitk
+    run_sk1.main_kernel = kernel
+    return run_sk1

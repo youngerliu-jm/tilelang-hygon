@@ -75,6 +75,7 @@ def parse_pmd_stats(run_dir: str, num_cus: int = 48, clock_ghz: float = 1.5) -> 
                 dispatch=int(os.path.basename(os.path.dirname(path))),
                 total_us=total_us,
                 body_us=body_us,
+                wave_timing_valid=len(wave_intervals) == (2 if num_cus == 96 else 1),
                 tcc_by_die=tcc_by_die,
                 tcc_hits=tcc_hits,
                 tcc_misses=tcc_misses,

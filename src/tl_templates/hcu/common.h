@@ -253,33 +253,34 @@ TL_DEVICE unsigned long long match_any_sync(unsigned long long mask, T value) {
   return out & active;
 }
 
-// Packed x2 element-wise math helpers (scalar float2).
+// Packed x2 element-wise math helpers.
 TL_DEVICE float2 add2(float2 a, float2 b) {
-  float2 out;
-  out.x = a.x + b.x;
-  out.y = a.y + b.y;
-  return out;
+  float32x2 va = {a.x, a.y};
+  float32x2 vb = {b.x, b.y};
+  float32x2 vc = va + vb;
+  return make_float2(vc[0], vc[1]);
 }
 
 TL_DEVICE float2 sub2(float2 a, float2 b) {
-  float2 out;
-  out.x = a.x - b.x;
-  out.y = a.y - b.y;
-  return out;
+  float32x2 va = {a.x, a.y};
+  float32x2 vb = {b.x, b.y};
+  float32x2 vc = va - vb;
+  return make_float2(vc[0], vc[1]);
 }
 
 TL_DEVICE float2 mul2(float2 a, float2 b) {
-  float32x2 va = *reinterpret_cast<const float32x2 *>(&a);
-  float32x2 vb = *reinterpret_cast<const float32x2 *>(&b);
+  float32x2 va = {a.x, a.y};
+  float32x2 vb = {b.x, b.y};
   float32x2 vc = va * vb;
-  return *reinterpret_cast<const float2 *>(&vc);
+  return make_float2(vc[0], vc[1]);
 }
 
 TL_DEVICE float2 fma2(float2 a, float2 b, float2 c) {
-  float2 out;
-  out.x = a.x * b.x + c.x;
-  out.y = a.y * b.y + c.y;
-  return out;
+  float32x2 va = {a.x, a.y};
+  float32x2 vb = {b.x, b.y};
+  float32x2 vc = {c.x, c.y};
+  float32x2 vr = __builtin_elementwise_fma(va, vb, vc);
+  return make_float2(vr[0], vr[1]);
 }
 
 TL_DEVICE float2 max2(float2 a, float2 b) {

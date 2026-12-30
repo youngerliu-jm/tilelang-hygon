@@ -365,6 +365,48 @@ inline std::optional<std::string> MakeCodegenReducer(const ReduceOpNode &op,
   return std::nullopt;
 }
 
+// Check if `index` as a function of `var` in [0, extent) is a bijection onto
+// a contiguous range [base, base + extent) with base aligned to `vsize`.
+// If so, sets *base_out = base (which is independent of `var`) and returns true.
+inline bool MatchContiguousPermutation(const PrimExpr &index, const Var &var,
+                                       int64_t extent, int vsize,
+                                       arith::Analyzer *analyzer,
+                                       PrimExpr *base_out) {
+  if (extent <= 0 || extent > 64 || extent % vsize != 0) {
+    return false;
+  }
+  PrimExpr zero_val =
+      analyzer->Simplify(Substitute(index, {{var, make_zero(var.dtype())}}));
+  std::vector<int64_t> offsets;
+  offsets.reserve(extent);
+  for (int64_t k = 0; k < extent; ++k) {
+    PrimExpr val = analyzer->Simplify(
+        Substitute(index, {{var, make_const(var.dtype(), k)}}));
+    PrimExpr diff = analyzer->Simplify(val - zero_val);
+    const int64_t *d = as_const_int(diff);
+    if (d == nullptr) {
+      return false;
+    }
+    offsets.push_back(*d);
+  }
+  int64_t min_off = *std::min_element(offsets.begin(), offsets.end());
+  std::vector<bool> seen(extent, false);
+  for (int64_t d : offsets) {
+    int64_t rel = d - min_off;
+    if (rel < 0 || rel >= extent || seen[rel]) {
+      return false;
+    }
+    seen[rel] = true;
+  }
+  PrimExpr base = analyzer->Simplify(zero_val + make_const(index.dtype(), min_off));
+  PrimExpr index_mod = FloorMod(base, make_const(index.dtype(), vsize));
+  if (!analyzer->CanProveEqual(index_mod, make_zero(index.dtype()))) {
+    return false;
+  }
+  *base_out = base;
+  return true;
+}
+
 inline bool CanUsePackedRamp(const PrimExpr &index, const Var &var, int vsize,
                              arith::Analyzer *analyzer) {
   ICHECK_GT(vsize, 1);
@@ -648,6 +690,11 @@ template <typename Impl> struct ReduceLowerer {
     reduce::CheckAllReduceWidth(reducing_threads, scale, op_name);
   }
 
+  static int GetAutoBatchSize(const ReduceOpNode &, const Buffer &,
+                              const reduce::ReduceOwnershipPlan &, Target) {
+    return 1;
+  }
+
   static Stmt LowerLocal(const ReduceOpNode &op, const Buffer &src_buffer,
                          const Buffer &dst_buffer,
                          const LowerArgs &lower_args) {
@@ -873,73 +920,86 @@ template <typename Impl> struct ReduceLowerer {
         if (vsize > 1 && !src_var_compressed.empty()) {
           auto *ext = src_var_compressed.back()->dom->extent.as<IntImmNode>();
           if (ext && ext->value >= vsize && ext->value % vsize == 0 &&
-              reduce::MakeCodegenReducer(op, vsize).has_value() &&
-              reduce::CanUsePackedRamp(src_indice_compressed.back(),
-                                       src_var_compressed.back()->var, vsize,
-                                       analyzer)) {
-            can_pack = true;
-            DataType vec_dtype = clear_buffer->dtype.with_lanes(vsize);
-            clear_buffer_packed =
-                decl_buffer(red_layout->OutputShape(), vec_dtype,
-                            clear_buffer->name + "_pack",
-                            GetPtrStorageScope(clear_buffer->data));
-            need_pack_buffer = true;
+              reduce::MakeCodegenReducer(op, vsize).has_value()) {
+            PrimExpr perm_base;
+            bool is_direct_ramp = reduce::CanUsePackedRamp(
+                src_indice_compressed.back(), src_var_compressed.back()->var,
+                vsize, analyzer);
+            bool is_perm_ramp =
+                !is_direct_ramp &&
+                reduce::MatchContiguousPermutation(
+                    src_indice_compressed.back(),
+                    src_var_compressed.back()->var, ext->value, vsize, analyzer,
+                    &perm_base);
+            if (is_direct_ramp || is_perm_ramp) {
+              can_pack = true;
+              DataType vec_dtype = clear_buffer->dtype.with_lanes(vsize);
+              clear_buffer_packed =
+                  decl_buffer(red_layout->OutputShape(), vec_dtype,
+                              clear_buffer->name + "_pack",
+                              GetPtrStorageScope(clear_buffer->data));
+              need_pack_buffer = true;
 
-            Array<Stmt> local_body;
+              Array<Stmt> local_body;
 
-            if (require_init ||
-                (need_duplicate && (op.type->IsMax() || op.type->IsMin() ||
-                                    op.type->IsAbsMax()))) {
-              local_body.push_back(BufferStore(clear_buffer_packed,
-                                               reduce::MakeInitValue(op, vsize),
-                                               red_indices));
+              if (require_init ||
+                  (need_duplicate && (op.type->IsMax() || op.type->IsMin() ||
+                                      op.type->IsAbsMax()))) {
+                local_body.push_back(BufferStore(
+                    clear_buffer_packed, reduce::MakeInitValue(op, vsize),
+                    red_indices));
+              }
+
+              const auto *ext_int =
+                  as_const_int(src_var_compressed.back()->dom->extent);
+              int64_t inner_extent = *ext_int;
+              PrimExpr halved_extent = Integer(inner_extent / vsize);
+
+              IterVar inner_var = src_var_compressed.back();
+
+              PrimExpr ramp_base =
+                  is_direct_ramp
+                      ? Substitute(
+                            src_indice_compressed.back(),
+                            {{inner_var->var, inner_var->var * Integer(2)}})
+                      : analyzer->Simplify(perm_base +
+                                           inner_var->var * Integer(vsize));
+              src_indice_compressed.Set(
+                  src_indice_compressed.size() - 1,
+                  Ramp(ramp_base, IntImm(DataType::Int(32), 1), vsize));
+
+              auto src_load = BufferLoad(src_buffer, src_indice_compressed);
+              auto *src_writer = src_load.CopyOnWrite();
+              src_writer->dtype = src_buffer->dtype.with_lanes(vsize);
+
+              Stmt reduce_local = BufferStore(
+                  clear_buffer_packed,
+                  reduce::MakeReduce(op, vsize,
+                                     BufferLoad(clear_buffer_packed, red_indices),
+                                     src_load),
+                  red_indices);
+
+              reduce_local = For(inner_var->var, 0, halved_extent,
+                                 ForKind::kUnrolled, reduce_local, std::nullopt);
+
+              for (int i = static_cast<int>(src_layout->OutputDim()) - 2;
+                   i >= 0; --i) {
+                reduce_local = For(src_var_compressed[i]->var, 0,
+                                   src_var_compressed[i]->dom->extent,
+                                   ForKind::kUnrolled, reduce_local,
+                                   std::nullopt);
+              }
+              local_body.push_back(reduce_local);
+
+              auto acc_vec = BufferLoad(clear_buffer_packed, red_indices);
+              auto lane0 = Shuffle::ExtractElement(acc_vec, 0);
+              auto lane1 = Shuffle::ExtractElement(acc_vec, 1);
+              auto scalar_result = reduce::MakeReduce(op, 1, lane0, lane1);
+              local_body.push_back(
+                  BufferStore(clear_buffer, scalar_result, red_indices));
+
+              stmts.push_back(SeqStmt(local_body));
             }
-
-            const auto *ext_int =
-                as_const_int(src_var_compressed.back()->dom->extent);
-            int64_t inner_extent = *ext_int;
-            PrimExpr halved_extent = Integer(inner_extent / vsize);
-
-            IterVar inner_var = src_var_compressed.back();
-
-            PrimExpr ramp_base =
-                Substitute(src_indice_compressed.back(),
-                           {{inner_var->var, inner_var->var * Integer(2)}});
-            src_indice_compressed.Set(
-                src_indice_compressed.size() - 1,
-                Ramp(ramp_base, IntImm(DataType::Int(32), 1), vsize));
-
-            auto src_load = BufferLoad(src_buffer, src_indice_compressed);
-            auto *src_writer = src_load.CopyOnWrite();
-            src_writer->dtype = src_buffer->dtype.with_lanes(vsize);
-
-            Stmt reduce_local = BufferStore(
-                clear_buffer_packed,
-                reduce::MakeReduce(op, vsize,
-                                   BufferLoad(clear_buffer_packed, red_indices),
-                                   src_load),
-                red_indices);
-
-            reduce_local = For(inner_var->var, 0, halved_extent,
-                               ForKind::kUnrolled, reduce_local, std::nullopt);
-
-            for (int i = static_cast<int>(src_layout->OutputDim()) - 2; i >= 0;
-                 --i) {
-              reduce_local =
-                  For(src_var_compressed[i]->var, 0,
-                      src_var_compressed[i]->dom->extent, ForKind::kUnrolled,
-                      reduce_local, std::nullopt);
-            }
-            local_body.push_back(reduce_local);
-
-            auto acc_vec = BufferLoad(clear_buffer_packed, red_indices);
-            auto lane0 = Shuffle::ExtractElement(acc_vec, 0);
-            auto lane1 = Shuffle::ExtractElement(acc_vec, 1);
-            auto scalar_result = reduce::MakeReduce(op, 1, lane0, lane1);
-            local_body.push_back(
-                BufferStore(clear_buffer, scalar_result, red_indices));
-
-            stmts.push_back(SeqStmt(local_body));
           }
         }
       }
@@ -967,7 +1027,11 @@ template <typename Impl> struct ReduceLowerer {
         stmts.push_back(reduce_local);
       }
 
-      const int batch = op.batch;
+      int batch = op.batch;
+      if (batch == 1 && !reduce_plan.thread_steps.empty()) {
+        batch = Impl::GetAutoBatchSize(op, clear_buffer, reduce_plan,
+                                       lower_args.target);
+      }
       if (batch > 1) {
         int64_t N_total = 1;
         for (const auto &s : clear_buffer->shape) {

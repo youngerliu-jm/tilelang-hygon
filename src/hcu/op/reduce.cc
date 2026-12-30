@@ -212,7 +212,41 @@ struct HCUReduce : backend::ReduceLowerer<HCUReduce> {
 
   static bool SupportsFp16Bf16NanReduce(Target) { return false; }
 
-  static int GetPreferredVectorizedSize(const ReduceOpNode &, Target) {
+  static int GetPreferredVectorizedSize(const ReduceOpNode &op, Target target) {
+    if (TargetIsHCU(target) && op.dst->dtype.is_float() &&
+        op.dst->dtype.bits() == 32 &&
+        (op.type->IsSum() || op.type->IsAbsSum())) {
+      return 2;
+    }
+    return 1;
+  }
+
+  static int GetAutoBatchSize(const ReduceOpNode &op,
+                              const Buffer &clear_buffer,
+                              const backend::reduce::ReduceOwnershipPlan &plan,
+                              Target target) {
+    if (!TargetIsHCU(target) || !op.dst->dtype.is_float() ||
+        op.dst->dtype.bits() != 32 ||
+        !(op.type->IsSum() || op.type->IsAbsSum())) {
+      return 1;
+    }
+    int warp_size = TargetHcuGetWarpSize(target);
+    for (const auto &step : plan.thread_steps) {
+      if (step.ReducingThreads() > warp_size) {
+        return 1;
+      }
+    }
+    int64_t n_total = 1;
+    for (const auto &s : clear_buffer->shape) {
+      const int64_t *p = as_const_int(s);
+      if (p == nullptr) {
+        return 1;
+      }
+      n_total *= *p;
+    }
+    if (n_total >= 2 && n_total % 2 == 0) {
+      return static_cast<int>(n_total);
+    }
     return 1;
   }
 

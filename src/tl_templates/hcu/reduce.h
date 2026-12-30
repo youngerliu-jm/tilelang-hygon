@@ -14,6 +14,54 @@ struct SumOp {
   }
 };
 
+struct SumOp_f32x2 {
+  TL_DEVICE float2 operator()(float2 const &x, float2 const &y) {
+    return tl::add2(x, y);
+  }
+};
+
+struct MaxOp_f32x2 {
+  TL_DEVICE float2 operator()(float2 const &x, float2 const &y) {
+    return tl::max2(x, y);
+  }
+};
+
+struct MinOp_f32x2 {
+  TL_DEVICE float2 operator()(float2 const &x, float2 const &y) {
+    return tl::min2(x, y);
+  }
+};
+
+template <int Mask>
+static __device__ __forceinline__ float2 permlane_sum_pair_f32(float2 v) {
+#if __has_builtin(__builtin_hcu_permlane16_swap_b32) && \
+    __has_builtin(__builtin_hcu_permlane32_swap_b32)
+  if constexpr (Mask == 16 || Mask == 32) {
+    unsigned int bx, by;
+    __builtin_memcpy(&bx, &v.x, sizeof(bx));
+    __builtin_memcpy(&by, &v.y, sizeof(by));
+    auto px = Mask == 16
+                  ? __builtin_hcu_permlane16_swap_b32(bx, bx, false, false)
+                  : __builtin_hcu_permlane32_swap_b32(bx, bx, false, false);
+    auto py = Mask == 16
+                  ? __builtin_hcu_permlane16_swap_b32(by, by, false, false)
+                  : __builtin_hcu_permlane32_swap_b32(by, by, false, false);
+    unsigned int px0 = px[0], px1 = px[1];
+    unsigned int py0 = py[0], py1 = py[1];
+    float x0, x1, y0, y1;
+    __builtin_memcpy(&x0, &px0, sizeof(x0));
+    __builtin_memcpy(&x1, &px1, sizeof(x1));
+    __builtin_memcpy(&y0, &py0, sizeof(y0));
+    __builtin_memcpy(&y1, &py1, sizeof(y1));
+    // Addition is commutative: {p[0], p[1]} holds {self, peer} on every lane.
+    return tl::add2(make_float2(x0, y0), make_float2(x1, y1));
+  }
+#endif
+  float2 peer =
+      make_float2(tl::shfl_xor<Mask>(v.x), tl::shfl_xor<Mask>(v.y));
+  return tl::add2(v, peer);
+}
+
 struct MaxOp {
   template <typename T> TL_DEVICE T operator()(T const &x, T const &y) {
     return tl::max(x, y);
@@ -125,6 +173,9 @@ struct AllReduce {
       red_buf[threadIdx.x - thread_offset] = x;
       Barrier::sync();
       x = Reducer()(x, red_buf[(threadIdx.x - thread_offset) ^ offset]);
+    } else if constexpr (std::is_same<Reducer, SumOp_f32x2>::value &&
+                         std::is_same<T, float2>::value) {
+      x = permlane_sum_pair_f32<offset>(x);
     } else {
       x = Reducer()(x, tl::shfl_xor<offset>(x));
     }
@@ -157,7 +208,12 @@ struct AllReduce {
     } else {
 #pragma unroll
       for (int i = 0; i < batch_size; ++i) {
-        x[i] = Reducer()(x[i], tl::shfl_xor<offset>(x[i]));
+        if constexpr (std::is_same<Reducer, SumOp_f32x2>::value &&
+                      std::is_same<T, float2>::value) {
+          x[i] = permlane_sum_pair_f32<offset>(x[i]);
+        } else {
+          x[i] = Reducer()(x[i], tl::shfl_xor<offset>(x[i]));
+        }
       }
     }
     if constexpr (offset != scale) {
